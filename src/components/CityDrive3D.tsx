@@ -4,8 +4,9 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { Flame, Fuel, Pause, Play, RotateCcw, SlidersHorizontal, Trophy, Wrench } from 'lucide-react';
+import { Flame, Fuel, MapPin, Pause, Play, RotateCcw, SlidersHorizontal, Trophy, Wrench } from 'lucide-react';
 import type { CarBrandSpec } from '../data/cars';
+import type { SpawnTarget } from '../App';
 import {
   ACHIEVEMENTS,
   type CameraView,
@@ -18,15 +19,13 @@ import {
   stepVehiclePhysics,
   type VehiclePhysicsState,
 } from '../physics/vehiclePhysics';
-import {
-  SURFACE_FRICTION,
-  VEHICLE_PHYSICS_SPECS,
-  type SurfaceType,
-} from '../physics/vehicleSpecs';
-import { buildCity3D, type City3DResult } from '../three/buildCity3D';
+import { VEHICLE_PHYSICS_SPECS, type SurfaceType } from '../physics/vehicleSpecs';
+import { loadElevationGrid } from '../world/demTerrain';
+import { fetchOsmWorldData } from '../world/osmOverpass';
+import { buildRealWorldScene, type BuiltRealWorld } from '../world/realWorldBuilder';
+import { localToLatLng } from '../world/geo';
 import { createCarEffects, type CarEffectsSystem } from '../three/carEffects3D';
 import { createWeatherSystem, type WeatherSystem } from '../three/weather3D';
-import { createTrafficSystem, type TrafficSystem } from '../three/traffic3D';
 import { EngineSound } from '../audio/engineSound';
 import type { ViewMode } from './HeaderOverlay';
 import './CityDrive3D.css';
@@ -35,12 +34,13 @@ interface CityDrive3DProps {
   selectedBrand: CarBrandSpec;
   selectedColor: string;
   viewMode: ViewMode;
-  activeCityId: string;
+  spawnTarget: SpawnTarget;
   settings: GameSettings;
   onUpdateSettings: (patch: Partial<GameSettings>) => void;
   profile: PlayerProfile;
   onUpdateProfile: React.Dispatch<React.SetStateAction<PlayerProfile>>;
   onOpenSettings: () => void;
+  onOpenOsmMap: () => void;
 }
 
 interface LoadedCarAsset {
@@ -54,7 +54,10 @@ interface HudState {
   gear: string;
   rpm: number;
   redlineRpm: number;
-  surfaceLabel: string;
+  roadName: string;
+  lat: number;
+  lng: number;
+  elevationM: number;
   frontLoadPct: number;
   slipDeg: number;
   nitroPct: number;
@@ -87,36 +90,13 @@ function normalizeModel(root: THREE.Object3D, spec: CarBrandSpec): THREE.Group {
   return wrapper;
 }
 
-function detectSurface(
-  x: number,
-  z: number,
-  weather: GameSettings['weather'],
-  cityId: string,
-  city: City3DResult | null
-): SurfaceType {
-  if (weather === 'snow') return 'snow';
-  if (weather === 'rain') return 'wet';
-  if (city) {
-    // Check if near any N-S or E-W road corridor
-    const halfRoad = city.roadWidth / 2 + 1.2;
-    for (let i = -2; i <= 2; i++) {
-      const roadCoord = i * city.blockSpacing;
-      if (Math.abs(x - roadCoord) <= halfRoad || Math.abs(z - roadCoord) <= halfRoad) {
-        return 'asphalt';
-      }
-    }
-    return cityId === 'dubai' ? 'sand' : 'grass';
-  }
-  return 'asphalt';
-}
-
 const SKY_COLORS: Record<
   TimeOfDay,
-  { bg: number; fog: number; fogNear: number; fogFar: number; sun: number; sunI: number; hemiI: number; winI: number; lampI: number; exposure: number }
+  { bg: number; fog: number; fogNear: number; fogFar: number; sun: number; sunI: number; hemiI: number; winI: number; exposure: number }
 > = {
-  day: { bg: 0x8fd0ee, fog: 0xaadbf0, fogNear: 70, fogFar: 245, sun: 0xfff5dc, sunI: 1.85, hemiI: 1.05, winI: 0.14, lampI: 0.35, exposure: 1.1 },
-  sunset: { bg: 0xe68b5a, fog: 0xea9d73, fogNear: 60, fogFar: 225, sun: 0xffa65e, sunI: 1.75, hemiI: 0.72, winI: 0.95, lampI: 1.65, exposure: 1.15 },
-  night: { bg: 0x0c1424, fog: 0x111c33, fogNear: 48, fogFar: 185, sun: 0x8aa8e8, sunI: 0.45, hemiI: 0.38, winI: 1.75, lampI: 2.6, exposure: 1.12 },
+  day: { bg: 0x8fd0ee, fog: 0xaadbf0, fogNear: 120, fogFar: 520, sun: 0xfff5dc, sunI: 1.9, hemiI: 1.1, winI: 0.04, exposure: 1.1 },
+  sunset: { bg: 0xe68b5a, fog: 0xea9d73, fogNear: 100, fogFar: 460, sun: 0xffa65e, sunI: 1.75, hemiI: 0.78, winI: 0.4, exposure: 1.14 },
+  night: { bg: 0x0c1424, fog: 0x111c33, fogNear: 75, fogFar: 320, sun: 0x8aa8e8, sunI: 0.5, hemiI: 0.42, winI: 0.85, exposure: 1.12 },
 };
 
 const MODE_GRIP: Record<GameSettings['physicsMode'], number> = {
@@ -131,12 +111,13 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   selectedBrand,
   selectedColor,
   viewMode,
-  activeCityId,
+  spawnTarget,
   settings,
   onUpdateSettings,
   profile,
   onUpdateProfile,
   onOpenSettings,
+  onOpenOsmMap,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
@@ -149,10 +130,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   const sunRef = useRef<THREE.DirectionalLight | null>(null);
   const hemiRef = useRef<THREE.HemisphereLight | null>(null);
 
-  const cityRef = useRef<City3DResult | null>(null);
+  const worldRef = useRef<BuiltRealWorld | null>(null);
   const effectsRef = useRef<CarEffectsSystem | null>(null);
   const weatherRef = useRef<WeatherSystem | null>(null);
-  const trafficRef = useRef<TrafficSystem | null>(null);
   const soundRef = useRef<EngineSound | null>(null);
 
   const carPivotRef = useRef<THREE.Group | null>(null);
@@ -162,15 +142,23 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   const gltfLoaderRef = useRef<GLTFLoader | null>(null);
 
   const [paused, setPaused] = useState(false);
+  const [worldStatus, setWorldStatus] = useState<string | null>('Loading real OpenStreetMap world…');
+  const [worldError, setWorldError] = useState<string | null>(null);
+  const [worldStats, setWorldStats] = useState<{ roads: number; buildings: number; baseElev: number } | null>(null);
   const [modelLoading, setModelLoading] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+
   const [hud, setHud] = useState<HudState>({
     speedKmh: 0,
     gear: '1',
     rpm: 1000,
     redlineRpm: 9000,
-    surfaceLabel: 'DRY ASPHALT',
+    roadName: spawnTarget.label,
+    lat: spawnTarget.lat,
+    lng: spawnTarget.lng,
+    elevationM: 0,
     frontLoadPct: 50,
     slipDeg: 0,
     nitroPct: 100,
@@ -182,25 +170,10 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     drifting: false,
   });
 
-  const simRef = useRef<{
-    state: VehiclePhysicsState;
-    nitro: number;
-    fuel: number;
-    damage: number;
-    shake: number;
-    distanceM: number;
-    sessionSavedDistM: number;
-    topSpeedKmh: number;
-    keys: Set<string>;
-    touch: { up: boolean; down: boolean; left: boolean; right: boolean; drift: boolean; boost: boolean };
-    brand: CarBrandSpec;
-    cityId: string;
-    viewMode: ViewMode;
-    settings: GameSettings;
-    paused: boolean;
-    unlocked: Set<string>;
-  }>({
-    state: createInitialPhysicsState(4.2, 22, 0),
+  const simRef = useRef({
+    state: createInitialPhysicsState(0, 0, 0),
+    baseElevationM: 0,
+    roadName: spawnTarget.label,
     nitro: 100,
     fuel: 100,
     damage: 0,
@@ -211,7 +184,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     keys: new Set<string>(),
     touch: { up: false, down: false, left: false, right: false, drift: false, boost: false },
     brand: selectedBrand,
-    cityId: activeCityId,
     viewMode,
     settings,
     paused: false,
@@ -219,7 +191,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   });
 
   simRef.current.brand = selectedBrand;
-  simRef.current.cityId = activeCityId;
   simRef.current.viewMode = viewMode;
   simRef.current.settings = settings;
   simRef.current.paused = paused;
@@ -244,6 +215,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     soundRef.current?.start(settings.audioEnabled);
   }, [settings.audioEnabled]);
 
+  // 1. Initialize Three.js Scene & Loop
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -260,9 +232,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       50,
       container.clientWidth / Math.max(container.clientHeight, 1),
       0.3,
-      450
+      2000
     );
-    camera.position.set(0, 4.5, 34);
+    camera.position.set(0, 6, 16);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -275,32 +247,30 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
-    // Photorealistic PBR reflections via RoomEnvironment + PMREMGenerator
     const pmrem = new THREE.PMREMGenerator(renderer);
     const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     scene.environment = envTex;
 
-    const hemi = new THREE.HemisphereLight(0xeef6ff, 0x2d3b4e, cfg.hemiI);
+    const hemi = new THREE.HemisphereLight(0xeef6ff, 0x3b4d3f, cfg.hemiI);
     scene.add(hemi);
     hemiRef.current = hemi;
 
     const sun = new THREE.DirectionalLight(cfg.sun, cfg.sunI);
-    sun.position.set(-70, 62, 48);
+    sun.position.set(-140, 180, 110);
     sun.castShadow = true;
     sun.shadow.mapSize.width = 2048;
     sun.shadow.mapSize.height = 2048;
-    sun.shadow.camera.near = 10;
-    sun.shadow.camera.far = 260;
-    sun.shadow.camera.left = -120;
-    sun.shadow.camera.right = 120;
-    sun.shadow.camera.top = 120;
-    sun.shadow.camera.bottom = -120;
+    sun.shadow.camera.near = 20;
+    sun.shadow.camera.far = 600;
+    sun.shadow.camera.left = -160;
+    sun.shadow.camera.right = 160;
+    sun.shadow.camera.top = 160;
+    sun.shadow.camera.bottom = -160;
     sun.shadow.bias = -0.0005;
     scene.add(sun);
     sunRef.current = sun;
 
     const carPivot = new THREE.Group();
-    carPivot.position.set(simRef.current.state.x, 0.06, simRef.current.state.z);
     const carTilt = new THREE.Group();
     carPivot.add(carTilt);
     scene.add(carPivot);
@@ -329,9 +299,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.07;
-    controls.maxPolarAngle = Math.PI / 2 - 0.06;
+    controls.maxPolarAngle = Math.PI / 2 - 0.05;
     controls.minDistance = 4.2;
-    controls.maxDistance = 18;
+    controls.maxDistance = 24;
     controls.enabled = false;
     controlsRef.current = controls;
 
@@ -351,8 +321,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       }
       if (e.code === 'KeyC') {
         const cur = simRef.current.settings.cameraView;
-        const next = CAM_ORDER[(CAM_ORDER.indexOf(cur) + 1) % CAM_ORDER.length];
-        onUpdateSettings({ cameraView: next });
+        onUpdateSettings({ cameraView: CAM_ORDER[(CAM_ORDER.indexOf(cur) + 1) % CAM_ORDER.length] });
         return;
       }
       if (e.code === 'KeyL') {
@@ -416,10 +385,16 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         sim.fuel = Math.max(0, sim.fuel - dt * (boosting ? 1.8 : 0.6));
       }
 
-      const city = cityRef.current;
-      const surface = detectSurface(st.x, st.z, s.weather, sim.cityId, city);
-
-      let event = { shifted: false, surface, isDrifting: false, isBraking: false };
+      const surface: SurfaceType =
+        s.weather === 'snow' ? 'snow' : s.weather === 'rain' ? 'wet' : 'asphalt';
+      const world = worldRef.current;
+      let groundY = 0.2;
+      let event: { shifted: boolean; surface: SurfaceType; isDrifting: boolean; isBraking: boolean } = {
+        shifted: false,
+        surface,
+        isDrifting: false,
+        isBraking: false,
+      };
 
       if (sim.viewMode === 'map') {
         const prevX = st.x;
@@ -445,72 +420,11 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
 
         if (event.shifted) sound.triggerShift();
 
-        // Building & world-bound collision resolution
-        if (city) {
-          const bound = city.worldHalfSize - 2.5;
-          if (st.x < -bound || st.x > bound) {
-            const impact = Math.abs(st.vx);
-            st.x = Math.max(-bound, Math.min(bound, st.x));
-            st.vx *= -0.35;
-            if (impact > 4 && s.cameraShake) sim.shake = Math.min(1, impact / 22);
-            if (impact > 6 && s.damageEnabled) sim.damage = Math.min(100, sim.damage + impact * 0.25);
-          }
-          if (st.z < -bound || st.z > bound) {
-            const impact = Math.abs(st.vz);
-            st.z = Math.max(-bound, Math.min(bound, st.z));
-            st.vz *= -0.35;
-            if (impact > 4 && s.cameraShake) sim.shake = Math.min(1, impact / 22);
-            if (impact > 6 && s.damageEnabled) sim.damage = Math.min(100, sim.damage + impact * 0.25);
-          }
-
-          const carRad = sim.brand.id === 'truck' ? 2.1 : 1.65;
-          for (const box of city.colliders) {
-            if (
-              st.x + carRad > box.minX &&
-              st.x - carRad < box.maxX &&
-              st.z + carRad > box.minZ &&
-              st.z - carRad < box.maxZ
-            ) {
-              const overlapL = st.x + carRad - box.minX;
-              const overlapR = box.maxX - (st.x - carRad);
-              const overlapT = st.z + carRad - box.minZ;
-              const overlapB = box.maxZ - (st.z - carRad);
-              const minOverlap = Math.min(overlapL, overlapR, overlapT, overlapB);
-              let impact = 0;
-              if (minOverlap === overlapL) {
-                st.x = box.minX - carRad;
-                impact = Math.abs(st.vx);
-                st.vx *= -0.38;
-                st.vz *= 0.85;
-              } else if (minOverlap === overlapR) {
-                st.x = box.maxX + carRad;
-                impact = Math.abs(st.vx);
-                st.vx *= -0.38;
-                st.vz *= 0.85;
-              } else if (minOverlap === overlapT) {
-                st.z = box.minZ - carRad;
-                impact = Math.abs(st.vz);
-                st.vz *= -0.38;
-                st.vx *= 0.85;
-              } else {
-                st.z = box.maxZ + carRad;
-                impact = Math.abs(st.vz);
-                st.vz *= -0.38;
-                st.vx *= 0.85;
-              }
-              if (impact > 4 && s.cameraShake) sim.shake = Math.min(1, sim.shake + impact / 20);
-              if (impact > 6 && s.damageEnabled) sim.damage = Math.min(100, sim.damage + impact * 0.3);
-            }
-          }
-
-          const hitCar = trafficRef.current?.update(dt, st.x, st.z, city.worldHalfSize, s.trafficDensity);
-          if (hitCar) {
-            const impact = st.speedMs;
-            st.vx *= -0.45;
-            st.vz *= -0.45;
-            if (s.cameraShake) sim.shake = Math.min(1, 0.55 + impact / 25);
-            if (s.damageEnabled) sim.damage = Math.min(100, sim.damage + 4);
-          }
+        if (world) {
+          const bound = world.worldHalfSize - 12;
+          st.x = Math.max(-bound, Math.min(bound, st.x));
+          st.z = Math.max(-bound, Math.min(bound, st.z));
+          groundY = world.sampleHeight(st.x, st.z) + 0.22;
         }
 
         sim.distanceM += Math.hypot(st.x - prevX, st.z - prevZ);
@@ -521,8 +435,8 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         if (s.timeOfDay === 'night' && speedKmh > 10) unlockAchievement('night_rider');
         if (event.isDrifting && st.slipDeg >= 30) unlockAchievement('drifter');
 
-        // Apply separated physical state to visual 3D rig
-        carPivot.position.set(st.x, 0.06, st.z);
+        // Seat vehicle directly on real DEM terrain height
+        carPivot.position.set(st.x, groundY, st.z);
         carPivot.rotation.y = -st.headingRad;
         carTilt.rotation.x = st.pitchRad;
         carTilt.rotation.z = st.rollRad;
@@ -534,31 +448,27 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           }
         }
 
-        // Camera rig driven by speed & physics
+        // Camera follow
         const nFwdX = Math.sin(st.headingRad);
         const nFwdZ = -Math.cos(st.headingRad);
-        sim.shake = Math.max(0, sim.shake - dt * 2.8);
-        const shakeAmt = s.cameraShake ? sim.shake * 0.45 : 0;
-        const shakeX = (Math.random() - 0.5) * shakeAmt;
-        const shakeY = (Math.random() - 0.5) * shakeAmt;
 
         if (s.cameraView === 'hood') {
-          camera.position.set(st.x + nFwdX * 0.65 + shakeX * 0.3, 1.55 + shakeY * 0.3, st.z + nFwdZ * 0.65);
-          camera.lookAt(st.x + nFwdX * 22, 1.3, st.z + nFwdZ * 22);
+          camera.position.set(st.x + nFwdX * 0.65, groundY + 1.55, st.z + nFwdZ * 0.65);
+          camera.lookAt(st.x + nFwdX * 22, groundY + 1.25, st.z + nFwdZ * 22);
         } else if (s.cameraView === 'roof') {
-          camera.position.lerp(new THREE.Vector3(st.x - nFwdX * 14, 15.5, st.z - nFwdZ * 14), Math.min(dt * 6, 1));
-          camera.lookAt(st.x + nFwdX * 4, 0.8, st.z + nFwdZ * 4);
+          camera.position.lerp(new THREE.Vector3(st.x - nFwdX * 16, groundY + 18, st.z - nFwdZ * 16), Math.min(dt * 6, 1));
+          camera.lookAt(st.x + nFwdX * 4, groundY + 0.8, st.z + nFwdZ * 4);
         } else {
           const camBack = s.cameraDistance + Math.min(2.5, st.speedMs * 0.038);
           camera.position.lerp(
             new THREE.Vector3(
-              st.x - nFwdX * camBack + shakeX,
-              3.9 + s.cameraDistance * 0.08 + shakeY,
+              st.x - nFwdX * camBack,
+              groundY + 3.9 + s.cameraDistance * 0.08,
               st.z - nFwdZ * camBack
             ),
             Math.min(dt * 7.5, 1)
           );
-          camera.lookAt(st.x + nFwdX * 8, 1.35, st.z + nFwdZ * 8);
+          camera.lookAt(st.x + nFwdX * 8, groundY + 1.35, st.z + nFwdZ * 8);
         }
 
         const targetFov = 50 + Math.min(15, (speedKmh / 260) * 12) + (boosting ? 6 : 0);
@@ -566,10 +476,12 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         camera.updateProjectionMatrix();
         controls.enabled = false;
       } else {
+        groundY = world ? world.sampleHeight(st.x, st.z) + 0.22 : 0.2;
+        carPivot.position.set(st.x, groundY, st.z);
         controls.enabled = true;
         carPivot.rotation.y += dt * 0.28;
         carTilt.rotation.set(0, 0, 0);
-        controls.target.set(st.x, 1.0, st.z);
+        controls.target.set(st.x, groundY + 1.0, st.z);
         controls.update();
       }
 
@@ -598,12 +510,16 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       hudAcc += dt;
       if (hudAcc > 0.065) {
         hudAcc = 0;
+        const geo = world ? localToLatLng(world.origin, st.x, st.z) : { lat: spawnTarget.lat, lng: spawnTarget.lng };
         setHud({
           speedKmh: st.speedMs * 3.6,
           gear: st.gear === -1 ? 'R' : st.gear === 0 ? 'N' : String(st.gear),
           rpm: Math.round(st.rpm),
           redlineRpm: spec.redlineRpm,
-          surfaceLabel: SURFACE_FRICTION[surface].label,
+          roadName: sim.roadName,
+          lat: geo.lat,
+          lng: geo.lng,
+          elevationM: Math.round(sim.baseElevationM + groundY),
           frontLoadPct: Math.round(st.frontLoadRatio * 100),
           slipDeg: Math.round(st.slipDeg),
           nitroPct: sim.nitro,
@@ -615,8 +531,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           drifting: event.isDrifting,
         });
 
+        // Draw real OpenStreetMap roads & buildings on the minimap!
         const mm = minimapRef.current;
-        if (mm && city && s.showMinimap) {
+        if (mm && world && s.showMinimap) {
           const ctx = mm.getContext('2d');
           if (ctx) {
             const w = mm.width;
@@ -624,28 +541,40 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             ctx.fillStyle = '#0f1620';
             ctx.fillRect(0, 0, w, h);
 
-            const scale = (w * 0.44) / city.worldHalfSize;
-            const toX = (wx: number) => w / 2 + wx * scale;
-            const toY = (wz: number) => h / 2 + wz * scale;
+            const zoomScale = 0.34;
+            const toX = (wx: number) => w / 2 + (wx - st.x) * zoomScale;
+            const toY = (wz: number) => h / 2 + (wz - st.z) * zoomScale;
 
-            ctx.fillStyle = '#334155';
-            for (let i = -2; i <= 2; i++) {
-              const pRoad = i * city.blockSpacing;
-              const rw = city.roadWidth * scale;
-              ctx.fillRect(toX(pRoad) - rw / 2, 0, rw, h);
-              ctx.fillRect(0, toY(pRoad) - rw / 2, w, rw);
+            // Real OSM building footprints
+            ctx.fillStyle = '#253244';
+            for (const b of world.buildingsLocal) {
+              if (b.points.length < 3) continue;
+              ctx.beginPath();
+              ctx.moveTo(toX(b.points[0].x), toY(b.points[0].z));
+              for (let i = 1; i < b.points.length; i++) {
+                ctx.lineTo(toX(b.points[i].x), toY(b.points[i].z));
+              }
+              ctx.closePath();
+              ctx.fill();
             }
-            ctx.fillStyle = '#1e293b';
-            for (const b of city.colliders) {
-              ctx.fillRect(toX(b.minX), toY(b.minZ), (b.maxX - b.minX) * scale, (b.maxZ - b.minZ) * scale);
+
+            // Real OSM roads
+            ctx.strokeStyle = '#94a3b8';
+            ctx.lineCap = 'round';
+            for (const r of world.roadsLocal) {
+              if (r.points.length < 2) continue;
+              ctx.lineWidth = Math.max(1.2, r.widthM * zoomScale * 0.8);
+              ctx.beginPath();
+              ctx.moveTo(toX(r.points[0].x), toY(r.points[0].z));
+              for (let i = 1; i < r.points.length; i++) {
+                ctx.lineTo(toX(r.points[i].x), toY(r.points[i].z));
+              }
+              ctx.stroke();
             }
-            ctx.fillStyle = '#fb923c';
-            for (const tc of trafficRef.current?.cars ?? []) {
-              if (!tc.group.visible) continue;
-              ctx.fillRect(toX(tc.group.position.x) - 1.5, toY(tc.group.position.z) - 1.5, 3, 3);
-            }
+
+            // Player car chevron at center
             ctx.save();
-            ctx.translate(toX(st.x), toY(st.z));
+            ctx.translate(w / 2, h / 2);
             ctx.rotate(st.headingRad);
             ctx.fillStyle = '#d1fa61';
             ctx.beginPath();
@@ -693,34 +622,78 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 2. Fetch Real OpenStreetMap Data + AWS Terrarium DEM Elevation whenever spawnTarget changes!
   useEffect(() => {
     const scene = sceneRef.current;
     if (!scene) return;
-    if (cityRef.current) scene.remove(cityRef.current.group);
-    if (trafficRef.current) scene.remove(trafficRef.current.group);
+    let cancelled = false;
 
-    const built = buildCity3D(activeCityId);
-    scene.add(built.group);
-    cityRef.current = built;
+    const loadRealWorld = async () => {
+      setWorldError(null);
+      setWorldStatus(`Loading OpenStreetMap & elevation for ${spawnTarget.label}…`);
 
-    const traffic = createTrafficSystem(built.blockSpacing, built.worldHalfSize);
-    scene.add(traffic.group);
-    trafficRef.current = traffic;
+      try {
+        const origin = { lat: spawnTarget.lat, lng: spawnTarget.lng };
+        const [elevation, osm] = await Promise.all([
+          loadElevationGrid(origin, 650, 64),
+          fetchOsmWorldData(origin, 520),
+        ]);
+        if (cancelled) return;
 
-    simRef.current.state = createInitialPhysicsState(4.2, 22, 0);
-    const cfg = SKY_COLORS[settings.timeOfDay];
-    built.windowMaterials.forEach(m => (m.emissiveIntensity = cfg.winI));
-    built.lampBulbs.forEach(m => (m.emissiveIntensity = cfg.lampI));
+        setWorldStatus(`Building ${osm.roads.length} real roads & ${osm.buildings.length} buildings…`);
+
+        if (worldRef.current) {
+          scene.remove(worldRef.current.group);
+          worldRef.current.dispose();
+        }
+
+        const built = buildRealWorldScene(osm, elevation);
+        scene.add(built.group);
+        worldRef.current = built;
+
+        // Apply lighting emissive setting
+        const cfg = SKY_COLORS[settings.timeOfDay];
+        built.windowMaterials.forEach(m => (m.emissiveIntensity = cfg.winI));
+
+        // Snap car directly onto nearest REAL OSM road aligned to its tangent!
+        simRef.current.state = createInitialPhysicsState(
+          built.spawn.x,
+          built.spawn.z,
+          built.spawn.headingRad
+        );
+        simRef.current.baseElevationM = elevation.baseElevationM;
+        simRef.current.roadName = built.spawn.roadName;
+
+        setWorldStats({
+          roads: built.roadCount,
+          buildings: built.buildingCount,
+          baseElev: Math.round(elevation.baseElevationM),
+        });
+        setWorldStatus(null);
+      } catch (err) {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : 'Failed to fetch OpenStreetMap data';
+        setWorldStatus(null);
+        setWorldError(msg);
+      }
+    };
+
+    void loadRealWorld();
+
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeCityId]);
+  }, [spawnTarget.lat, spawnTarget.lng, spawnTarget.seq, reloadNonce]);
 
+  // 3. Apply Time of Day & Weather Fog
   useEffect(() => {
     const scene = sceneRef.current;
     const fog = fogRef.current;
     const sun = sunRef.current;
     const hemi = hemiRef.current;
     const renderer = rendererRef.current;
-    const city = cityRef.current;
+    const world = worldRef.current;
     const weather = weatherRef.current;
     if (!scene || !fog || !sun || !hemi || !renderer || !weather) return;
 
@@ -734,12 +707,12 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     sun.intensity = cfg.sunI * (settings.weather === 'rain' ? 0.65 : 1);
     hemi.intensity = cfg.hemiI;
     renderer.toneMappingExposure = cfg.exposure;
-    if (city) {
-      city.windowMaterials.forEach(m => (m.emissiveIntensity = cfg.winI));
-      city.lampBulbs.forEach(m => (m.emissiveIntensity = cfg.lampI));
+    if (world) {
+      world.windowMaterials.forEach(m => (m.emissiveIntensity = cfg.winI));
     }
   }, [settings.timeOfDay, settings.weather]);
 
+  // 4. Load & swap actual distinct GLB vehicle models
   useEffect(() => {
     const tilt = carTiltRef.current;
     const loader = gltfLoaderRef.current;
@@ -860,12 +833,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     activeAssetRef.current.paintMaterials.forEach(m => m.color.set(selectedColor));
   }, [selectedColor, selectedBrand.paintable]);
 
-  useEffect(() => {
-    if (viewMode === 'garage' && cameraRef.current) {
-      cameraRef.current.position.set(simRef.current.state.x + 6.2, 2.8, simRef.current.state.z + 6.4);
-    }
-  }, [viewMode]);
-
   const refuelAndRepair = () => {
     simRef.current.fuel = 100;
     simRef.current.damage = 0;
@@ -875,7 +842,12 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   };
 
   const resetPosition = () => {
-    simRef.current.state = createInitialPhysicsState(4.2, 22, 0);
+    const sp = worldRef.current?.spawn;
+    simRef.current.state = createInitialPhysicsState(
+      sp?.x ?? 0,
+      sp?.z ?? 0,
+      sp?.headingRad ?? 0
+    );
     refuelAndRepair();
   };
 
@@ -893,7 +865,24 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         className={`city3d-canvas ${viewMode === 'garage' ? 'garage-cursor' : ''}`}
       />
 
-      {modelLoading && (
+      {worldStatus && <div className="car-loading-pill">{worldStatus}</div>}
+      {worldError && (
+        <div className="pause-overlay">
+          <div className="pause-card">
+            <h2>MAP LOAD ERROR</h2>
+            <p>{worldError}</p>
+            <div className="pause-actions">
+              <button type="button" className="done-btn" onClick={() => setReloadNonce(n => n + 1)}>
+                <RotateCcw size={14} /> RETRY
+              </button>
+              <button type="button" className="reset-btn" onClick={onOpenOsmMap}>
+                <MapPin size={14} /> PICK ANOTHER SPOT
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {modelLoading && !worldStatus && (
         <div className="car-loading-pill">Loading {selectedBrand.brand} {selectedBrand.model}…</div>
       )}
       {modelError && <div className="car-loading-pill error">{modelError}</div>}
@@ -903,11 +892,16 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         </div>
       )}
 
+      {/* Top-Right Controls */}
       <div className="city3d-controls">
+        <button type="button" className="vehicle-pill-btn" onClick={onOpenOsmMap} title="Pick any road on OpenStreetMap">
+          <MapPin size={13} />
+          <span>{hud.roadName}</span>
+          {worldStats && <small>{worldStats.roads} RDS · {worldStats.buildings} BLDG</small>}
+        </button>
         <button type="button" className="vehicle-pill-btn" onClick={onOpenSettings}>
           <SlidersHorizontal size={13} />
-          <span>{selectedBrand.brand} {selectedBrand.model}</span>
-          <small>{hud.surfaceLabel}</small>
+          <span>{selectedBrand.brand}</span>
         </button>
         {(hud.fuelPct < 40 || hud.damagePct > 25) && (
           <button type="button" className="icon-square-btn warn" onClick={refuelAndRepair} title="Refuel & Repair">
@@ -917,7 +911,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         <button type="button" className="icon-square-btn" onClick={() => setPaused(p => !p)} title="Pause (Esc)">
           {paused ? <Play size={14} /> : <Pause size={14} />}
         </button>
-        <button type="button" className="icon-square-btn" onClick={resetPosition} title="Reset car">
+        <button type="button" className="icon-square-btn" onClick={resetPosition} title="Respawn on road">
           <RotateCcw size={14} />
         </button>
       </div>
@@ -926,16 +920,16 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         <div className="pause-overlay">
           <div className="pause-card">
             <h2>PAUSED</h2>
-            <p>{selectedBrand.brand} {selectedBrand.model} · {settings.physicsMode.toUpperCase()}</p>
+            <p>{spawnTarget.label} · {hud.elevationM} m elev</p>
             <div className="pause-actions">
               <button type="button" className="done-btn" onClick={() => setPaused(false)}>
                 <Play size={14} /> RESUME
               </button>
+              <button type="button" className="reset-btn" onClick={() => { setPaused(false); onOpenOsmMap(); }}>
+                <MapPin size={14} /> CHANGE LOCATION (OSM)
+              </button>
               <button type="button" className="reset-btn" onClick={() => { setPaused(false); onOpenSettings(); }}>
                 <SlidersHorizontal size={14} /> SETTINGS
-              </button>
-              <button type="button" className="reset-btn" onClick={() => { resetPosition(); setPaused(false); }}>
-                <RotateCcw size={14} /> REPAIR & RESET
               </button>
             </div>
           </div>
@@ -944,12 +938,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
 
       {settings.showMinimap && (
         <div className="minimap-wrap">
-          <canvas ref={minimapRef} width={128} height={128} className="minimap-canvas" />
+          <canvas ref={minimapRef} width={136} height={136} className="minimap-canvas" />
           <div className="controls-hint city3d-hints">
-            <span><kbd>WASD</kbd> Drive</span>
-            <span><kbd>C</kbd> Cam</span>
-            <span><kbd>H</kbd> Horn</span>
-            <span><kbd>L</kbd> Lights</span>
+            <span>{hud.lat.toFixed(4)}°, {hud.lng.toFixed(4)}° · {hud.elevationM}m</span>
           </div>
         </div>
       )}
@@ -961,7 +952,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
               <span className="hud-badge boost"><Flame size={11} /> NITRO</span>
             )}
             {hud.drifting && <span className="hud-badge drift">DRIFT {hud.slipDeg}°</span>}
-            <span className="hud-top">{hud.rpm} RPM · F{hud.frontLoadPct}/R{100 - hud.frontLoadPct}</span>
+            <span className="hud-top">{hud.rpm} RPM</span>
           </div>
           <div className="speedo-main">
             <span className="speed-num">{absSpeed}</span>
@@ -985,15 +976,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             </div>
             <span>{Math.round(hud.fuelPct)}%</span>
           </div>
-          {settings.damageEnabled && (
-            <div className="nitro-row">
-              <span>DMG</span>
-              <div className="nitro-bar">
-                <div className="nitro-fill" style={{ width: `${hud.damagePct}%`, background: '#f97316' }} />
-              </div>
-              <span>{Math.round(hud.damagePct)}%</span>
-            </div>
-          )}
         </div>
       )}
 

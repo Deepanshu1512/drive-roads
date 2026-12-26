@@ -33,6 +33,7 @@ interface DrivingGameProps {
   viewMode: ViewMode;
   mapStyle: MapStyle;
   onChangeMapStyle: (style: MapStyle) => void;
+  onDriveAtLocation?: (lat: number, lng: number, label: string) => void;
 }
 
 interface TelemetryState {
@@ -99,6 +100,7 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
   viewMode,
   mapStyle,
   onChangeMapStyle,
+  onDriveAtLocation,
 }) => {
   const mapElRef = useRef<HTMLDivElement | null>(null);
   const glElRef = useRef<HTMLDivElement | null>(null);
@@ -767,12 +769,36 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
           {viewMode !== 'explore' && ` · ${Math.round(telemetry.headingDeg)}° · ${telemetry.distanceKm.toFixed(2)} km`}
         </div>
         {viewMode === 'explore' ? (
-          <div className="controls-hint">
+          <div className="controls-hint" style={{ gap: 10, alignItems: 'center' }}>
             <span>
               {inspectedPoint
                 ? `Pinned: ${inspectedPoint.lat.toFixed(5)}, ${inspectedPoint.lng.toFixed(5)}`
-                : 'Pan, zoom, or click the map to inspect coordinates · Click DRIVE to launch 3D car'}
+                : 'Click anywhere on OpenStreetMap to pick a spawn road'}
             </span>
+            {onDriveAtLocation && (
+              <button
+                type="button"
+                onClick={() =>
+                  onDriveAtLocation(
+                    inspectedPoint?.lat ?? telemetry.lat,
+                    inspectedPoint?.lng ?? telemetry.lng,
+                    telemetry.locationLabel
+                  )
+                }
+                style={{
+                  padding: '4px 10px',
+                  border: 'none',
+                  background: '#d1fa61',
+                  color: '#10140d',
+                  fontFamily: "'DM Mono', monospace",
+                  fontSize: '0.62rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                DRIVE HERE →
+              </button>
+            )}
           </div>
         ) : (
           <div className="controls-hint">

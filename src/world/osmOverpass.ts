@@ -1,0 +1,172 @@
+import { boundingBoxForRadius, type LatLng } from './geo';
+
+export interface OsmRoad {
+  id: number;
+  name: string;
+  highway: string;
+  surface: string;
+  lanes: number;
+  widthM: number;
+  oneway: boolean;
+  coords: LatLng[];
+}
+
+export interface OsmBuilding {
+  id: number;
+  heightM: number;
+  coords: LatLng[];
+}
+
+export interface OsmArea {
+  id: number;
+  kind: 'water' | 'park';
+  coords: LatLng[];
+}
+
+export interface OsmWorldData {
+  origin: LatLng;
+  radiusM: number;
+  roads: OsmRoad[];
+  buildings: OsmBuilding[];
+  areas: OsmArea[];
+}
+
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+];
+
+const memoryCache = new Map<string, OsmWorldData>();
+
+function cacheKey(origin: LatLng, radiusM: number): string {
+  return `${origin.lat.toFixed(3)}_${origin.lng.toFixed(3)}_${radiusM}`;
+}
+
+export function roadWidthForHighway(highway: string, tags: Record<string, string>): number {
+  const explicitWidth = parseFloat(tags.width || '');
+  if (Number.isFinite(explicitWidth) && explicitWidth >= 2.5 && explicitWidth <= 35) {
+    return explicitWidth;
+  }
+  const lanes = parseInt(tags.lanes || '', 10);
+  if (Number.isFinite(lanes) && lanes >= 1 && lanes <= 8) {
+    return lanes * 3.3 + 1.0;
+  }
+  switch (highway) {
+    case 'motorway':
+    case 'trunk':
+      return 13.0;
+    case 'primary':
+      return 10.5;
+    case 'secondary':
+      return 8.8;
+    case 'tertiary':
+      return 7.4;
+    case 'residential':
+    case 'unclassified':
+      return 6.0;
+    case 'service':
+    case 'living_street':
+      return 4.6;
+    case 'track':
+    case 'path':
+      return 3.4;
+    default:
+      return 5.8;
+  }
+}
+
+interface OverpassElement {
+  type: string;
+  id: number;
+  tags?: Record<string, string>;
+  geometry?: Array<{ lat: number; lon: number }>;
+}
+
+/**
+ * Fetch real OpenStreetMap roads, building footprints, parks, and water bodies
+ * around the user's chosen geographic coordinates.
+ */
+export async function fetchOsmWorldData(origin: LatLng, radiusM = 520): Promise<OsmWorldData> {
+  const key = cacheKey(origin, radiusM);
+  const mem = memoryCache.get(key);
+  if (mem) return mem;
+
+  const bb = boundingBoxForRadius(origin, radiusM);
+  const bbox = `${bb.south.toFixed(5)},${bb.west.toFixed(5)},${bb.north.toFixed(5)},${bb.east.toFixed(5)}`;
+
+  const query = `
+[out:json][timeout:25];
+(
+  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|service|living_street|track)$"](${bbox});
+  way["building"](${bbox});
+  way["natural"="water"](${bbox});
+  way["leisure"="park"](${bbox});
+  way["natural"="wood"](${bbox});
+  way["landuse"="forest"](${bbox});
+);
+out geom;
+`.trim();
+
+  let lastErr: Error | null = null;
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+        body: `data=${encodeURIComponent(query)}`,
+      });
+      if (!resp.ok) {
+        throw new Error(`Overpass HTTP ${resp.status}`);
+      }
+      const json = (await resp.json()) as { elements?: OverpassElement[] };
+      const elements = json.elements ?? [];
+
+      const roads: OsmRoad[] = [];
+      const buildings: OsmBuilding[] = [];
+      const areas: OsmArea[] = [];
+
+      for (const el of elements) {
+        if (el.type !== 'way' || !el.geometry || el.geometry.length < 2) continue;
+        const tags = el.tags ?? {};
+        const coords: LatLng[] = el.geometry.map(g => ({ lat: g.lat, lng: g.lon }));
+
+        if (tags.highway) {
+          roads.push({
+            id: el.id,
+            name: tags.name || tags.ref || tags.highway,
+            highway: tags.highway,
+            surface: tags.surface || 'asphalt',
+            lanes: parseInt(tags.lanes || '2', 10) || 2,
+            widthM: roadWidthForHighway(tags.highway, tags),
+            oneway: tags.oneway === 'yes',
+            coords,
+          });
+        } else if (tags.building && coords.length >= 3) {
+          const explicitH = parseFloat(tags.height || '');
+          const levels = parseInt(tags['building:levels'] || '', 10);
+          let heightM = 9 + (el.id % 4) * 3.5;
+          if (Number.isFinite(explicitH) && explicitH > 2 && explicitH < 320) {
+            heightM = explicitH;
+          } else if (Number.isFinite(levels) && levels >= 1 && levels <= 120) {
+            heightM = levels * 3.4;
+          }
+          buildings.push({ id: el.id, heightM, coords });
+        } else if (coords.length >= 3) {
+          if (tags.natural === 'water') {
+            areas.push({ id: el.id, kind: 'water', coords });
+          } else if (tags.leisure === 'park' || tags.natural === 'wood' || tags.landuse === 'forest') {
+            areas.push({ id: el.id, kind: 'park', coords });
+          }
+        }
+      }
+
+      const result: OsmWorldData = { origin, radiusM, roads, buildings, areas };
+      memoryCache.set(key, result);
+      return result;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  throw lastErr ?? new Error('Failed to load OpenStreetMap data from Overpass API.');
+}

@@ -1,5 +1,6 @@
 // Repeatable driving physics validation script for Drives Road
 // Run after building or via: node scripts/validatePhysics.mjs
+import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 
@@ -73,10 +74,49 @@ for (const spec of Object.values(VEHICLE_PHYSICS_SPECS)) {
   }
   const stopDist = Math.abs(b.z - startZ);
 
+  // Assert sane physics invariants per vehicle
+  assert.ok(Number.isFinite(peakSpeed) && peakSpeed > 100 && peakSpeed < 450, `${spec.id} peakSpeed out of bounds: ${peakSpeed}`);
+  assert.ok(t0to100 !== null && t0to100 > 1.5 && t0to100 < 20, `${spec.id} 0-100 out of bounds: ${t0to100}`);
+  assert.ok(stopDist > 15 && stopDist < 90, `${spec.id} 100-0 stopDist out of bounds: ${stopDist}`);
+  assert.ok(s.gear >= 4, `${spec.id} did not shift into high gear: G${s.gear}`);
+
   console.log(
     `${spec.id.padEnd(14)} | ${String(spec.massKg).padStart(8)} | ${(t0to100 ? t0to100.toFixed(2) + ' s' : 'N/A').padStart(10)} | ${peakSpeed.toFixed(1).padStart(8)} | ${stopDist.toFixed(1).padStart(13)} | G${s.gear}`
   );
 }
 
+// Assert wet/snow surface slows braking compared to dry asphalt
+const ferrari = VEHICLE_PHYSICS_SPECS.ferrari;
+const stopForSurface = (surface) => {
+  const b = createInitialPhysicsState();
+  b.vz = -(100 / 3.6);
+  for (let i = 0; i < 60 * 20; i++) {
+    stepVehiclePhysics(b, ferrari, {
+      throttle: 0, brake: 1, steer: 0, handbrake: false, boost: false,
+      surface, gripMultiplier: 1, steerSensitivity: 1, modeGripFactor: 1, damagePenalty: 1,
+    }, 1 / 60);
+    if (b.speedMs < 0.2) break;
+  }
+  return Math.abs(b.z);
+};
+const dryStop = stopForSurface('asphalt');
+const wetStop = stopForSurface('wet');
+const snowStop = stopForSurface('snow');
+assert.ok(wetStop > dryStop, `Expected wet braking (${wetStop.toFixed(1)}m) > dry (${dryStop.toFixed(1)}m)`);
+assert.ok(snowStop > wetStop, `Expected snow braking (${snowStop.toFixed(1)}m) > wet (${wetStop.toFixed(1)}m)`);
+
+// Assert steering changes heading & creates lateral drift with handbrake
+const driftState = createInitialPhysicsState();
+driftState.vz = -25;
+for (let i = 0; i < 30; i++) {
+  stepVehiclePhysics(driftState, ferrari, {
+    throttle: 0.6, brake: 0, steer: 1, handbrake: true, boost: false,
+    surface: 'asphalt', gripMultiplier: 1, steerSensitivity: 1, modeGripFactor: 1, damagePenalty: 1,
+  }, 1 / 60);
+}
+assert.ok(driftState.headingRad > 0.1, `Expected positive yaw on right steer, got ${driftState.headingRad}`);
+assert.ok(driftState.slipDeg > 10, `Expected significant slip angle under handbrake drift, got ${driftState.slipDeg}`);
+
 fs.rmSync('.tmp-phys', { recursive: true, force: true });
-console.log('Validation complete.\n');
+console.log(`Surface braking check: dry=${dryStop.toFixed(1)}m < wet=${wetStop.toFixed(1)}m < snow=${snowStop.toFixed(1)}m`);
+console.log('All physics assertions passed.\n');

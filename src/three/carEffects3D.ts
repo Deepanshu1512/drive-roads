@@ -198,12 +198,12 @@ export function createCarEffects(): CarEffectsSystem {
     );
   };
 
-  const spawnSkid = (x: number, z: number, headingRad: number) => {
+  const spawnSkid = (x: number, y: number, z: number, headingRad: number) => {
     const s = skidPool[skidIdx];
     skidIdx = (skidIdx + 1) % skidPool.length;
     s.life = 8.0;
     s.mesh.visible = true;
-    s.mesh.position.set(x, 0.085, z);
+    s.mesh.position.set(x, y + 0.04, z);
     s.mesh.rotation.y = -headingRad;
     s.mat.opacity = 0.52;
   };
@@ -256,7 +256,7 @@ export function createCarEffects(): CarEffectsSystem {
         smokeCooldown = drifting ? 0.035 : 0.06;
         const smokeColor = drifting ? 0xe5e7eb : 0xfed7aa;
         for (const side of [-0.78, 0.78]) {
-          spawnSmoke(backX + rightX * side, 0.28, backZ + rightZ * side, smokeColor, 1);
+          spawnSmoke(backX + rightX * side, carPos.y + 0.25, backZ + rightZ * side, smokeColor, 1);
         }
       }
     }
@@ -264,7 +264,7 @@ export function createCarEffects(): CarEffectsSystem {
     if (drifting && absSpeed > 5 && skidCooldown <= 0) {
       skidCooldown = 0.03;
       for (const side of [-0.78, 0.78]) {
-        spawnSkid(backX + rightX * side, backZ + rightZ * side, headingRad);
+        spawnSkid(backX + rightX * side, carPos.y, backZ + rightZ * side, headingRad);
       }
     }
 

@@ -4,7 +4,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { Flame, Fuel, MapPin, Pause, Play, RotateCcw, SlidersHorizontal, Trophy, Wrench } from 'lucide-react';
+import { Flame, Fuel, MapPin, Navigation, Pause, Play, RotateCcw, SlidersHorizontal, Trophy, Wrench } from 'lucide-react';
 import type { CarBrandSpec } from '../data/cars';
 import type { SpawnTarget } from '../App';
 import {
@@ -19,10 +19,10 @@ import {
   stepVehiclePhysics,
   type VehiclePhysicsState,
 } from '../physics/vehiclePhysics';
-import { VEHICLE_PHYSICS_SPECS, type SurfaceType } from '../physics/vehicleSpecs';
+import { VEHICLE_PHYSICS_SPECS, SURFACE_FRICTION, type SurfaceType } from '../physics/vehicleSpecs';
 import { loadElevationGrid } from '../world/demTerrain';
 import { fetchOsmWorldData } from '../world/osmOverpass';
-import { buildRealWorldScene, type BuiltRealWorld } from '../world/realWorldBuilder';
+import { buildRealWorldScene, type BuiltRealWorld, type RouteResult } from '../world/realWorldBuilder';
 import { localToLatLng } from '../world/geo';
 import { createCarEffects, type CarEffectsSystem } from '../three/carEffects3D';
 import { createWeatherSystem, type WeatherSystem } from '../three/weather3D';
@@ -55,6 +55,7 @@ interface HudState {
   rpm: number;
   redlineRpm: number;
   roadName: string;
+  surfaceLabel: string;
   lat: number;
   lng: number;
   elevationM: number;
@@ -131,6 +132,8 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   const hemiRef = useRef<THREE.HemisphereLight | null>(null);
 
   const worldRef = useRef<BuiltRealWorld | null>(null);
+  const routeGroupRef = useRef<THREE.Group | null>(null);
+  const activeRouteRef = useRef<RouteResult | null>(null);
   const effectsRef = useRef<CarEffectsSystem | null>(null);
   const weatherRef = useRef<WeatherSystem | null>(null);
   const soundRef = useRef<EngineSound | null>(null);
@@ -149,6 +152,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   const [modelError, setModelError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [routeDistanceM, setRouteDistanceM] = useState<number | null>(null);
 
   const [hud, setHud] = useState<HudState>({
     speedKmh: 0,
@@ -156,6 +160,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     rpm: 1000,
     redlineRpm: 9000,
     roadName: spawnTarget.label,
+    surfaceLabel: SURFACE_FRICTION.asphalt.label,
     lat: spawnTarget.lat,
     lng: spawnTarget.lng,
     elevationM: 0,
@@ -174,6 +179,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     state: createInitialPhysicsState(0, 0, 0),
     baseElevationM: 0,
     roadName: spawnTarget.label,
+    surface: 'asphalt' as SurfaceType,
+    slopePitch: 0,
+    slopeRoll: 0,
     nitro: 100,
     fuel: 100,
     damage: 0,
@@ -268,6 +276,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     sun.shadow.camera.bottom = -160;
     sun.shadow.bias = -0.0005;
     scene.add(sun);
+    scene.add(sun.target);
     sunRef.current = sun;
 
     const carPivot = new THREE.Group();
@@ -285,6 +294,10 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     const weather = createWeatherSystem();
     scene.add(weather.group);
     weatherRef.current = weather;
+
+    const routeGroup = new THREE.Group();
+    scene.add(routeGroup);
+    routeGroupRef.current = routeGroup;
 
     const sound = new EngineSound();
     sound.start(settings.audioEnabled);
@@ -385,9 +398,23 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         sim.fuel = Math.max(0, sim.fuel - dt * (boosting ? 1.8 : 0.6));
       }
 
-      const surface: SurfaceType =
-        s.weather === 'snow' ? 'snow' : s.weather === 'rain' ? 'wet' : 'asphalt';
       const world = worldRef.current;
+      const roadSample = world ? world.sampleRoadAt(st.x, st.z) : { onRoad: true, roadName: sim.roadName, surface: 'asphalt' as const };
+      const surface: SurfaceType =
+        s.weather === 'snow'
+          ? 'snow'
+          : roadSample.surface === 'sand'
+            ? 'sand'
+            : !roadSample.onRoad
+              ? 'grass'
+              : s.weather === 'rain'
+                ? 'wet'
+                : 'asphalt';
+      sim.surface = surface;
+      if (world && sim.viewMode === 'map') {
+        sim.roadName = roadSample.onRoad ? roadSample.roadName : 'Off-Road';
+      }
+
       let groundY = 0.2;
       let event: { shifted: boolean; surface: SurfaceType; isDrifting: boolean; isBraking: boolean } = {
         shifted: false,
@@ -424,7 +451,46 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           const bound = world.worldHalfSize - 12;
           st.x = Math.max(-bound, Math.min(bound, st.x));
           st.z = Math.max(-bound, Math.min(bound, st.z));
+
+          // Real OpenStreetMap building collision resolution with rebound & damage
+          const hit = world.resolveBuildingCollision(st.x, st.z, 1.85);
+          if (hit.hit) {
+            st.x += hit.pushX;
+            st.z += hit.pushZ;
+            const vn = st.vx * hit.normalX + st.vz * hit.normalZ;
+            if (vn < 0) {
+              const impactSpeed = -vn;
+              const restitution = 0.35;
+              st.vx -= (1 + restitution) * vn * hit.normalX;
+              st.vz -= (1 + restitution) * vn * hit.normalZ;
+              st.vx *= 0.72;
+              st.vz *= 0.72;
+              if (impactSpeed > 4.0) {
+                sim.shake = Math.min(0.65, sim.shake + (impactSpeed / 30) * 0.45);
+                if (s.damageEnabled) {
+                  sim.damage = Math.min(100, sim.damage + impactSpeed * 0.85);
+                }
+              }
+            }
+          }
+
           groundY = world.sampleHeight(st.x, st.z) + 0.22;
+
+          // Align vehicle pitch & roll to actual DEM terrain slope
+          const fwdX = Math.sin(st.headingRad);
+          const fwdZ = -Math.cos(st.headingRad);
+          const rightX = Math.cos(st.headingRad);
+          const rightZ = Math.sin(st.headingRad);
+          const eps = 2.0;
+          const hFwd = world.sampleHeight(st.x + fwdX * eps, st.z + fwdZ * eps);
+          const hBack = world.sampleHeight(st.x - fwdX * eps, st.z - fwdZ * eps);
+          const hRight = world.sampleHeight(st.x + rightX * eps, st.z + rightZ * eps);
+          const hLeft = world.sampleHeight(st.x - rightX * eps, st.z - rightZ * eps);
+          const targetSlopePitch = Math.max(-0.42, Math.min(0.42, Math.atan2(hFwd - hBack, eps * 2)));
+          const targetSlopeRoll = Math.max(-0.42, Math.min(0.42, Math.atan2(hRight - hLeft, eps * 2)));
+          const slopeDamp = Math.min(1, dt * 10);
+          sim.slopePitch += (targetSlopePitch - sim.slopePitch) * slopeDamp;
+          sim.slopeRoll += (targetSlopeRoll - sim.slopeRoll) * slopeDamp;
         }
 
         sim.distanceM += Math.hypot(st.x - prevX, st.z - prevZ);
@@ -435,11 +501,34 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         if (s.timeOfDay === 'night' && speedKmh > 10) unlockAchievement('night_rider');
         if (event.isDrifting && st.slipDeg >= 30) unlockAchievement('drifter');
 
-        // Seat vehicle directly on real DEM terrain height
+        // Live GPS route arrival check
+        const activeRoute = activeRouteRef.current;
+        if (activeRoute && activeRoute.found && activeRoute.points.length > 0) {
+          const dest = activeRoute.points[activeRoute.points.length - 1];
+          const distToDest = Math.hypot(dest.x - st.x, dest.z - st.z);
+          if (distToDest < 18) {
+            activeRouteRef.current = null;
+            if (routeGroupRef.current) {
+              while (routeGroupRef.current.children.length > 0) {
+                routeGroupRef.current.remove(routeGroupRef.current.children[0]);
+              }
+            }
+            setRouteDistanceM(null);
+            setToast('Destination reached! (+150 XP, +300 CR)');
+            window.setTimeout(() => setToast(null), 3500);
+            onUpdateProfile(prev => ({ ...prev, xp: prev.xp + 150, credits: prev.credits + 300 }));
+          }
+        }
+
+        // Seat vehicle directly on real DEM terrain height with slope + suspension tilt
         carPivot.position.set(st.x, groundY, st.z);
         carPivot.rotation.y = -st.headingRad;
-        carTilt.rotation.x = st.pitchRad;
-        carTilt.rotation.z = st.rollRad;
+        carTilt.rotation.x = sim.slopePitch + st.pitchRad;
+        carTilt.rotation.z = sim.slopeRoll + st.rollRad;
+
+        // Keep directional sunlight shadow frustum centered on player
+        sun.target.position.set(st.x, groundY, st.z);
+        sun.position.set(st.x - 140, groundY + 180, st.z + 110);
 
         const asset = activeAssetRef.current;
         if (asset) {
@@ -469,6 +558,14 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             Math.min(dt * 7.5, 1)
           );
           camera.lookAt(st.x + nFwdX * 8, groundY + 1.35, st.z + nFwdZ * 8);
+        }
+
+        if (s.cameraShake && sim.shake > 0.005) {
+          camera.position.x += (Math.random() - 0.5) * sim.shake;
+          camera.position.y += (Math.random() - 0.5) * sim.shake * 0.7;
+          sim.shake = Math.max(0, sim.shake - dt * 2.2);
+        } else {
+          sim.shake = 0;
         }
 
         const targetFov = 50 + Math.min(15, (speedKmh / 260) * 12) + (boosting ? 6 : 0);
@@ -517,6 +614,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           rpm: Math.round(st.rpm),
           redlineRpm: spec.redlineRpm,
           roadName: sim.roadName,
+          surfaceLabel: SURFACE_FRICTION[sim.surface].label,
           lat: geo.lat,
           lng: geo.lng,
           elevationM: Math.round(sim.baseElevationM + groundY),
@@ -572,6 +670,25 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
               ctx.stroke();
             }
 
+            // Active A* GPS route line & destination pin
+            const activeRoute = activeRouteRef.current;
+            if (activeRoute && activeRoute.found && activeRoute.points.length >= 2) {
+              ctx.strokeStyle = '#38bdf8';
+              ctx.lineWidth = 2.6;
+              ctx.beginPath();
+              ctx.moveTo(toX(activeRoute.points[0].x), toY(activeRoute.points[0].z));
+              for (let i = 1; i < activeRoute.points.length; i++) {
+                ctx.lineTo(toX(activeRoute.points[i].x), toY(activeRoute.points[i].z));
+              }
+              ctx.stroke();
+              const dest = activeRoute.points[activeRoute.points.length - 1];
+              ctx.fillStyle = '#38bdf8';
+              ctx.beginPath();
+              ctx.arc(toX(dest.x), toY(dest.z), 4.2, 0, Math.PI * 2);
+              ctx.fill();
+              setRouteDistanceM(Math.round(Math.hypot(dest.x - st.x, dest.z - st.z)));
+            }
+
             // Player car chevron at center
             ctx.save();
             ctx.translate(w / 2, h / 2);
@@ -609,6 +726,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       cancelAnimationFrame(rafId);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('resize', onResize);
       sound.dispose();
       weather.dispose();
       effects.dispose();
@@ -645,6 +763,13 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         if (worldRef.current) {
           scene.remove(worldRef.current.group);
           worldRef.current.dispose();
+        }
+        activeRouteRef.current = null;
+        setRouteDistanceM(null);
+        if (routeGroupRef.current) {
+          while (routeGroupRef.current.children.length > 0) {
+            routeGroupRef.current.remove(routeGroupRef.current.children[0]);
+          }
         }
 
         const built = buildRealWorldScene(osm, elevation);
@@ -851,6 +976,71 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     refuelAndRepair();
   };
 
+  const clearRoute = () => {
+    activeRouteRef.current = null;
+    setRouteDistanceM(null);
+    const rg = routeGroupRef.current;
+    if (rg) {
+      while (rg.children.length > 0) rg.remove(rg.children[0]);
+    }
+  };
+
+  const toggleGpsRoute = () => {
+    if (activeRouteRef.current) {
+      clearRoute();
+      return;
+    }
+    const world = worldRef.current;
+    const rg = routeGroupRef.current;
+    if (!world || !rg) return;
+
+    const st = simRef.current.state;
+    const dest = world.pickDestination(st.x, st.z);
+    if (!dest) {
+      setToast('No connected destination found in this tile');
+      window.setTimeout(() => setToast(null), 2500);
+      return;
+    }
+    const route = world.findRoute(st.x, st.z, dest.x, dest.z);
+    if (!route.found || route.points.length < 2) {
+      setToast('Could not calculate connected OSM route');
+      window.setTimeout(() => setToast(null), 2500);
+      return;
+    }
+
+    activeRouteRef.current = route;
+    while (rg.children.length > 0) rg.remove(rg.children[0]);
+
+    // 3D elevated cyan GPS line conforming to real DEM heightfield
+    const linePts = route.points.map(
+      p => new THREE.Vector3(p.x, world.sampleHeight(p.x, p.z) + 1.15, p.z)
+    );
+    const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
+    const lineMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.95 });
+    rg.add(new THREE.Line(lineGeo, lineMat));
+
+    // Glowing destination beacon pillar
+    const end = route.points[route.points.length - 1];
+    const endY = world.sampleHeight(end.x, end.z);
+    const beacon = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.1, 1.1, 42, 16, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.28,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    beacon.position.set(end.x, endY + 21, end.z);
+    rg.add(beacon);
+
+    const lastName = route.roadNames[route.roadNames.length - 1] || 'Waypoint';
+    setRouteDistanceM(Math.round(route.totalDistanceM));
+    setToast(`GPS: ${Math.round(route.totalDistanceM)}m to ${lastName}`);
+    window.setTimeout(() => setToast(null), 3200);
+  };
+
   const setTouch = (key: keyof typeof simRef.current.touch, val: boolean) => {
     simRef.current.touch[key] = val;
   };
@@ -898,6 +1088,15 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           <MapPin size={13} />
           <span>{hud.roadName}</span>
           {worldStats && <small>{worldStats.roads} RDS · {worldStats.buildings} BLDG</small>}
+        </button>
+        <button
+          type="button"
+          className="vehicle-pill-btn"
+          onClick={toggleGpsRoute}
+          title={routeDistanceM !== null ? 'Clear GPS route' : 'Plan real A* route along OSM roads'}
+        >
+          <Navigation size={13} />
+          <span>{routeDistanceM !== null ? `${routeDistanceM} m` : 'ROUTE'}</span>
         </button>
         <button type="button" className="vehicle-pill-btn" onClick={onOpenSettings}>
           <SlidersHorizontal size={13} />
@@ -952,6 +1151,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
               <span className="hud-badge boost"><Flame size={11} /> NITRO</span>
             )}
             {hud.drifting && <span className="hud-badge drift">DRIFT {hud.slipDeg}°</span>}
+            <span className="hud-top">{hud.surfaceLabel}</span>
             <span className="hud-top">{hud.rpm} RPM</span>
           </div>
           <div className="speedo-main">
@@ -976,6 +1176,15 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             </div>
             <span>{Math.round(hud.fuelPct)}%</span>
           </div>
+          {settings.damageEnabled && (
+            <div className="nitro-row">
+              <span>DMG</span>
+              <div className="nitro-bar">
+                <div className="nitro-fill" style={{ width: `${hud.damagePct}%`, background: hud.damagePct > 60 ? '#ef4444' : '#f59e0b' }} />
+              </div>
+              <span>{Math.round(hud.damagePct)}%</span>
+            </div>
+          )}
         </div>
       )}
 

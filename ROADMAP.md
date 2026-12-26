@@ -17,9 +17,11 @@
 ## 2. World & Geography System
 - [x] Real-world OpenStreetMap explorer (`OSM MAP` tab with Leaflet + Nominatim search)
 - [x] Real-world coordinates (lat/lng) & 6 global city presets (Mumbai, London, Paris, Tokyo, New York, Dubai)
-- [x] Stylized 3D city road grid with asphalt lanes, markings, crosswalks, sidewalks, parks, fountains, trees, and skyscrapers
-- [ ] Entire Earth 3D representation with real elevation data (DEM)
-- [ ] Real-world OSM 3D building extrusion streaming via Overpass / tile server
+- [x] Live single-tile real-world OSM 3D driving (`src/world/osmOverpass.ts`, `realWorldBuilder.ts`): draped roads, extruded building footprints, parks, water polygons
+- [x] Real AWS Terrarium DEM elevation heightfield (`src/world/demTerrain.ts`) with bilinear height sampling & slope alignment
+- [x] Live road name & surface type detection (`src/world/spatialQueries.ts`: asphalt / dirt / off-road grass)
+- [ ] Continuous multi-chunk planet-scale streaming with Floating Origin & offline LRU disk cache
+- [ ] Self-hosted PMTiles / Overture Maps pipeline for production scale (avoiding public Overpass rate limits)
 - [ ] Cliffs, deserts, mud, terrain deformation, toll plazas, tunnels, flyovers
 
 ## 3. World Streaming System
@@ -42,10 +44,11 @@
 - [ ] Commercial manufacturer licensing or original fictional fleet
 
 ## 5. Vehicle Physics & Driving
+- [x] Pure headless vehicle physics (`src/physics/vehiclePhysics.ts`, `vehicleSpecs.ts`): torque curve, 5–7 speed auto transmission, aero drag/downforce, axle load transfer
 - [x] Vector velocity (`vx`, `vz`) with lateral tire grip & real drift slip angle
-- [x] Torque-curve acceleration, braking, reverse, neutral, automatic 6-speed gear readout
-- [x] Per-vehicle mass, max speed, acceleration, grip, brake power & suspension bounce
-- [x] Building & traffic collision rebound with configurable camera shake
+- [x] Terrain slope pitch/roll alignment & terrain-anchored tire skid marks / drift smoke
+- [x] Surface-dependent grip & rolling resistance (dry asphalt, wet asphalt, snow, sand/dirt, grass/off-road)
+- [x] Real OSM building polygon collision resolution with rebound impulse, camera shake & damage penalty
 - [x] Keyboard (`WASD`/Arrows, `Space` drift, `Shift` nitro, `C` camera, `H` horn, `L` lights, `P`/`Esc` pause) + mobile touch controls
 - [x] Adjustable physics modes (`ARCADE` / `DRIFT` / `REALISTIC`), tire grip & steering sensitivity sliders
 - [ ] Manual clutch / full multi-raycast suspension / steering wheel force feedback
@@ -57,9 +60,8 @@
 - [ ] Full modeled cockpit interiors with animated steering wheel, pedals & mirrors
 
 ## 7. Traffic AI
-- [x] Dynamic AI traffic vehicles on city avenues with headlights/taillights
-- [x] Player-proximity braking awareness & collision detection
-- [x] Configurable traffic density slider (`0–100%`)
+- [x] Standalone lane-based AI traffic module (`src/three/traffic3D.ts`) for the legacy grid city
+- [ ] Real-world OSM road-graph AI traffic spawning, lane following & proximity braking
 - [ ] Intersection traffic signals, overtaking, lane changing, jams & emergency vehicles
 
 ## 8. Pedestrians & NPCs
@@ -84,10 +86,11 @@
 - [ ] Recorded engine samples, 3D positional traffic audio, rain/wind ambience & Doppler effect
 
 ## 12. Map & Navigation
-- [x] Interactive OpenStreetMap explorer (`OSM MAP` tab) with click-to-pin coordinates
-- [x] Live Nominatim location search & 3 tile styles (`OSM`, `VOYAGER`, `NIGHT`)
-- [x] Live 2D Canvas minimap inside 3D driving mode showing roads, buildings, traffic & player chevron
-- [ ] Turn-by-turn routing, ETA, waypoints & voice guidance
+- [x] Real-world OpenStreetMap explorer (`OSM MAP` tab with Leaflet + Nominatim search)
+- [x] Live A\* road-graph GPS route planner (`src/world/roadGraph.ts`) with 3D cyan route line, destination beacon, minimap overlay & arrival reward
+- [x] Pure hierarchical tile & floating-origin streaming foundation (`src/world/worldStreaming.ts`, unit-tested)
+- [x] Live 2D Canvas minimap inside 3D driving mode showing real OSM roads, buildings, GPS route & player chevron
+- [ ] Turn-by-turn voice guidance & multi-tile cross-country routing (e.g., Mumbai → Delhi)
 
 ## 13. Game Modes
 - [x] Free roam 3D city driving + OpenStreetMap exploration + Garage inspection
@@ -113,7 +116,8 @@
 ## 18–27. Controls, Rendering, Optimization, Online, Accessibility, Security, QA, Release, Advanced, PM
 - [x] Clean Git repository with `.gitignore` & automated Vercel CI/CD deployments
 - [x] TypeScript strict mode (`tsc --noEmit`) & Vite production build verification
+- [x] Automated headless physics assertions (`scripts/validatePhysics.mjs`) & world spatial/collision unit tests (`scripts/testWorldSystems.mjs`) via `npm test`
 - [x] `ARCHITECTURE.md` and `ROADMAP.md` documentation
 - [ ] Steering wheel / gamepad / tilt steering / custom key bindings
-- [ ] Full automated unit/integration/E2E test suite
+- [ ] Browser E2E test suite (Playwright/WebGL smoke tests)
 - [ ] Account auth, cloud backend, multiplayer, store release assets & Unity migration (if pursued)

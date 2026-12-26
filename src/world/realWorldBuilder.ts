@@ -2,6 +2,25 @@ import * as THREE from 'three';
 import { latLngToLocal, type LatLng } from './geo';
 import type { ElevationGrid } from './demTerrain';
 import type { OsmRoad, OsmWorldData } from './osmOverpass';
+import {
+  computeBounds,
+  resolveBuildingCollisions,
+  sampleRoadNetwork,
+  type BuildingCollider,
+  type BuildingCollisionResult,
+  type RoadCollider,
+  type RoadSample,
+} from './spatialQueries';
+
+import {
+  buildRoadGraph,
+  findRouteAStar,
+  pickDestinationNode,
+  type RoadGraph,
+  type RouteResult,
+} from './roadGraph';
+
+export type { BuildingCollisionResult, RoadSample, RouteResult };
 
 export interface RoadSpawnPoint {
   x: number;
@@ -16,6 +35,12 @@ export interface BuiltRealWorld {
   origin: LatLng;
   worldHalfSize: number;
   sampleHeight: (x: number, z: number) => number;
+  sampleTerrainNormal: (x: number, z: number) => { nx: number; ny: number; nz: number };
+  sampleRoadAt: (x: number, z: number) => RoadSample;
+  resolveBuildingCollision: (x: number, z: number, radius: number) => BuildingCollisionResult;
+  roadGraph: RoadGraph;
+  findRoute: (startX: number, startZ: number, goalX: number, goalZ: number) => RouteResult;
+  pickDestination: (fromX: number, fromZ: number) => { x: number; z: number } | null;
   windowMaterials: THREE.MeshStandardMaterial[];
   spawn: RoadSpawnPoint;
   roadCount: number;
@@ -299,14 +324,39 @@ export function buildRealWorldScene(
   });
 
   const roadsLocal: BuiltRealWorld['roadsLocal'] = [];
+  const roadSpatial: RoadCollider[] = [];
+  const roadGraphInputs: Array<{
+    id: number;
+    name: string;
+    highway: string;
+    widthM: number;
+    oneway: boolean;
+    points: Array<{ x: number; z: number }>;
+  }> = [];
 
   for (const road of osm.roads) {
     const pts = road.coords.map(c => latLngToLocal(osm.origin, c));
     roadsLocal.push({ name: road.name, widthM: road.widthM, points: pts });
+    roadGraphInputs.push({
+      id: road.id,
+      name: road.name,
+      highway: road.highway,
+      widthM: road.widthM,
+      oneway: road.oneway,
+      points: pts,
+    });
 
     const isMajor = ['motorway', 'trunk', 'primary', 'secondary'].includes(road.highway);
     const isDirt = road.surface === 'dirt' || road.surface === 'gravel' || road.highway === 'track';
     const yOff = isMajor ? 0.22 : isDirt ? 0.14 : 0.18;
+
+    roadSpatial.push({
+      name: road.name,
+      halfW: road.widthM * 0.5,
+      isDirt,
+      ...computeBounds(pts),
+      points: pts,
+    });
 
     const geo = buildRoadRibbonGeometry(pts, road.widthM, elevation.sample, yOff);
     if (!geo) continue;
@@ -332,10 +382,13 @@ export function buildRealWorldScene(
   });
 
   const buildingsLocal: BuiltRealWorld['buildingsLocal'] = [];
+  const buildingColliders: BuildingCollider[] = [];
+
   for (const b of osm.buildings) {
     const pts = b.coords.map(c => latLngToLocal(osm.origin, c));
     if (pts.length < 3) continue;
     buildingsLocal.push({ points: pts });
+    buildingColliders.push({ ...computeBounds(pts), points: pts });
 
     const shape = new THREE.Shape();
     shape.moveTo(pts[0].x, -pts[0].z);
@@ -367,6 +420,32 @@ export function buildRealWorldScene(
 
   const spawn = findBestRoadSpawn(osm.roads, osm.origin, elevation.sample);
 
+  const sampleTerrainNormal = (x: number, z: number) => {
+    const eps = 2.0;
+    const hL = elevation.sample(x - eps, z);
+    const hR = elevation.sample(x + eps, z);
+    const hD = elevation.sample(x, z - eps);
+    const hU = elevation.sample(x, z + eps);
+    const nx = hL - hR;
+    const ny = 2 * eps;
+    const nz = hD - hU;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    return { nx: nx / len, ny: ny / len, nz: nz / len };
+  };
+
+  const sampleRoadAt = (x: number, z: number): RoadSample => sampleRoadNetwork(x, z, roadSpatial);
+
+  const resolveBuildingCollision = (x: number, z: number, radius: number): BuildingCollisionResult =>
+    resolveBuildingCollisions(x, z, radius, buildingColliders);
+
+  const roadGraph = buildRoadGraph(roadGraphInputs);
+
+  const findRoute = (startX: number, startZ: number, goalX: number, goalZ: number): RouteResult =>
+    findRouteAStar(roadGraph, startX, startZ, goalX, goalZ);
+
+  const pickDestination = (fromX: number, fromZ: number) =>
+    pickDestinationNode(roadGraph, fromX, fromZ, 120, Math.min(360, osm.radiusM - 30));
+
   const dispose = () => {
     geometries.forEach(g => g.dispose());
     textures.forEach(t => t.dispose());
@@ -383,6 +462,12 @@ export function buildRealWorldScene(
     origin: osm.origin,
     worldHalfSize: osm.radiusM,
     sampleHeight: elevation.sample,
+    sampleTerrainNormal,
+    sampleRoadAt,
+    resolveBuildingCollision,
+    roadGraph,
+    findRoute,
+    pickDestination,
     windowMaterials,
     spawn,
     roadCount: osm.roads.length,

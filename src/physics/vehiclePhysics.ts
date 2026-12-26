@@ -188,6 +188,11 @@ export function stepVehiclePhysics(
   if (Math.abs(vFwd) < 0.05 && input.throttle < 0.05 && input.brake < 0.05) vFwd = 0;
   state.longAccelMs2 = (vFwd - prevFwd) / safeDt;
 
+  // Commit longitudinal velocity change in world space BEFORE rotating heading
+  // so momentum naturally creates a real lateral slip angle when steering/drifting.
+  state.vx = fwdX * vFwd + rightX * vLat;
+  state.vz = fwdZ * vFwd + rightZ * vLat;
+
   // Bicycle-model steering & lateral grip (Pacejka-like clamped response)
   const steerAngle = input.steer * spec.maxSteerAngleRad * input.steerSensitivity;
   const speedMag = Math.hypot(vFwd, vLat);
@@ -198,21 +203,24 @@ export function stepVehiclePhysics(
     state.headingRad += clampedYaw * safeDt;
   }
 
+  // Re-project existing world momentum into the NEW heading basis to expose true slip
+  const nFwdX = Math.sin(state.headingRad);
+  const nFwdZ = -Math.cos(state.headingRad);
+  const nRightX = Math.cos(state.headingRad);
+  const nRightZ = Math.sin(state.headingRad);
+  vFwd = state.vx * nFwdX + state.vz * nFwdZ;
+  const prevLat = state.vx * nRightX + state.vz * nRightZ;
+
   const latGripFactor =
     spec.corneringStiffness *
     surf.mu *
     input.gripMultiplier *
     input.modeGripFactor *
     (input.handbrake ? 0.16 : 1.0);
-  const prevLat = vLat;
-  vLat *= Math.max(0, 1 - latGripFactor * safeDt);
+  vLat = prevLat * Math.max(0, 1 - latGripFactor * safeDt);
   state.latAccelMs2 = (vLat - prevLat) / safeDt;
 
-  // Re-project into world velocity
-  const nFwdX = Math.sin(state.headingRad);
-  const nFwdZ = -Math.cos(state.headingRad);
-  const nRightX = Math.cos(state.headingRad);
-  const nRightZ = Math.sin(state.headingRad);
+  // Commit damped velocity back into world space
   state.vx = nFwdX * vFwd + nRightX * vLat;
   state.vz = nFwdZ * vFwd + nRightZ * vLat;
   state.x += state.vx * safeDt;

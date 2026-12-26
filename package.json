@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node scripts/validatePhysics.mjs && node scripts/testWorldSystems.mjs"
+    "test": "node scripts/validatePhysics.mjs && node scripts/testWorldSystems.mjs && node scripts/testGrounding.mjs"
   },
   "dependencies": {
     "@types/three": "^0.188.0",

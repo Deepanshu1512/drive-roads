@@ -25,7 +25,14 @@ import {
   createTerrainPbrTextures,
 } from '../three/proceduralTextures';
 
-export type { BuildingCollisionResult, RoadSample, RouteResult };
+import {
+  buildSharedRoadPolyline,
+  queryAuthoritativeSurface,
+  type RoadSurfaceSegment,
+  type SurfaceQueryResult,
+} from './surfaceQuery';
+
+export type { BuildingCollisionResult, RoadSample, RouteResult, SurfaceQueryResult };
 
 export interface RoadSpawnPoint {
   x: number;
@@ -41,12 +48,14 @@ export interface BuiltRealWorld {
   worldHalfSize: number;
   sampleHeight: (x: number, z: number) => number;
   sampleTerrainNormal: (x: number, z: number) => { nx: number; ny: number; nz: number };
+  sampleSurface: (x: number, z: number, referenceY?: number) => SurfaceQueryResult;
   sampleRoadAt: (x: number, z: number) => RoadSample;
   resolveBuildingCollision: (x: number, z: number, radius: number) => BuildingCollisionResult;
   roadGraph: RoadGraph;
   findRoute: (startX: number, startZ: number, goalX: number, goalZ: number) => RouteResult;
   pickDestination: (fromX: number, fromZ: number) => { x: number; z: number } | null;
   setRoadWetness: (wetness: number) => void;
+  surfaceStats: { subdividedSegments: number; bridgeSegments: number };
   windowMaterials: THREE.MeshStandardMaterial[];
   spawn: RoadSpawnPoint;
   roadCount: number;
@@ -57,11 +66,9 @@ export interface BuiltRealWorld {
   dispose: () => void;
 }
 
-function buildRoadRibbonGeometry(
-  pts: Array<{ x: number; z: number }>,
-  width: number,
-  sampleHeight: (x: number, z: number) => number,
-  yOffset: number
+function buildRoadRibbonGeometryFrom3D(
+  pts: Array<{ x: number; y: number; z: number }>,
+  width: number
 ): THREE.BufferGeometry | null {
   if (pts.length < 2) return null;
   const halfW = width / 2;
@@ -86,15 +93,11 @@ function buildRoadRibbonGeometry(
 
     if (i > 0) accDist += Math.hypot(p.x - prev.x, p.z - prev.z);
 
-    const lx = p.x - rx * halfW;
-    const lz = p.z - rz * halfW;
-    const rxp = p.x + rx * halfW;
-    const rzp = p.z + rz * halfW;
-
-    const ly = sampleHeight(lx, lz) + yOffset;
-    const ry = sampleHeight(rxp, rzp) + yOffset;
-
-    positions.push(lx, ly, lz, rxp, ry, rzp);
+    // Exact shared deck elevation from buildSharedRoadPolyline
+    positions.push(
+      p.x - rx * halfW, p.y, p.z - rz * halfW,
+      p.x + rx * halfW, p.y, p.z + rz * halfW
+    );
     uvs.push(0, accDist * 0.12, 1, accDist * 0.12);
 
     if (i < pts.length - 1) {
@@ -168,10 +171,11 @@ export function buildRealWorldScene(
   const extraMaterials: THREE.Material[] = [];
 
   const half = elevation.halfSizeM;
-  const res = elevation.resolution;
+  // Adaptive non-linear radial terrain mesh (112x112): finer near the player/origin, coarser at horizon
+  const meshSegs = 111;
 
-  // 1. Real 3D Terrain Heightfield Mesh with slope + elevation PBR blending
-  const terrainGeo = new THREE.PlaneGeometry(half * 2, half * 2, res - 1, res - 1);
+  // 1. Real 3D Terrain Heightfield Mesh with adaptive density + slope/elevation PBR blending
+  const terrainGeo = new THREE.PlaneGeometry(half * 2, half * 2, meshSegs, meshSegs);
   terrainGeo.rotateX(-Math.PI / 2);
   const posAttr = terrainGeo.attributes.position as THREE.BufferAttribute;
   const colors = new Float32Array(posAttr.count * 3);
@@ -182,19 +186,25 @@ export function buildRealWorldScene(
   const tmpColor = new THREE.Color();
 
   for (let i = 0; i < posAttr.count; i++) {
-    const x = posAttr.getX(i);
-    const z = posAttr.getZ(i);
-    const h = elevation.sample(x, z);
+    // Radial non-linear warp concentrates vertex resolution near driving center without cracks
+    const nx = posAttr.getX(i) / half;
+    const nz = posAttr.getZ(i) / half;
+    const wx = Math.sign(nx) * (0.38 * Math.abs(nx) + 0.62 * nx * nx) * half;
+    const wz = Math.sign(nz) * (0.38 * Math.abs(nz) + 0.62 * nz * nz) * half;
+    posAttr.setX(i, wx);
+    posAttr.setZ(i, wz);
+
+    const h = elevation.sample(wx, wz);
     posAttr.setY(i, h);
 
     // Estimate local slope magnitude to blend rock strata on steep hillsides
     const eps = 3.0;
-    const dhx = elevation.sample(x + eps, z) - elevation.sample(x - eps, z);
-    const dhz = elevation.sample(x, z + eps) - elevation.sample(x, z - eps);
+    const dhx = elevation.sample(wx + eps, wz) - elevation.sample(wx - eps, wz);
+    const dhz = elevation.sample(wx, wz + eps) - elevation.sample(wx, wz - eps);
     const slope = Math.hypot(dhx, dhz) / (2 * eps);
 
     // Deterministic organic patch noise so flat terrain never looks uniform
-    const n = 0.5 + 0.5 * Math.sin(x * 0.043 + z * 0.031) * Math.cos(x * 0.019 - z * 0.052);
+    const n = 0.5 + 0.5 * Math.sin(wx * 0.043 + wz * 0.031) * Math.cos(wx * 0.019 - wz * 0.052);
     tmpColor.copy(cGrass).lerp(cDryGrass, n * 0.65);
 
     if (h > 22) {
@@ -433,6 +443,8 @@ export function buildRealWorldScene(
 
   const roadsLocal: BuiltRealWorld['roadsLocal'] = [];
   const roadSpatial: RoadCollider[] = [];
+  const surfaceSegments: RoadSurfaceSegment[] = [];
+  let bridgeSegments = 0;
   const roadGraphInputs: Array<{
     id: number;
     name: string;
@@ -441,6 +453,11 @@ export function buildRealWorldScene(
     oneway: boolean;
     points: Array<{ x: number; z: number }>;
   }> = [];
+
+  const bridgePierMat = new THREE.MeshStandardMaterial({ color: 0x6f747b, roughness: 0.9, metalness: 0.08 });
+  const pierGeo = new THREE.CylinderGeometry(0.45, 0.55, 1, 8);
+  geometries.push(pierGeo);
+  extraMaterials.push(bridgePierMat);
 
   for (const road of osm.roads) {
     const pts = road.coords.map(c => latLngToLocal(osm.origin, c));
@@ -456,7 +473,6 @@ export function buildRealWorldScene(
 
     const isMajor = ['motorway', 'trunk', 'primary', 'secondary'].includes(road.highway);
     const isDirt = road.surface === 'dirt' || road.surface === 'gravel' || road.highway === 'track';
-    const yOff = isMajor ? 0.22 : isDirt ? 0.14 : 0.18;
 
     roadSpatial.push({
       name: road.name,
@@ -466,13 +482,49 @@ export function buildRealWorldScene(
       points: pts,
     });
 
-    const geo = buildRoadRibbonGeometry(pts, road.widthM, elevation.sample, yOff);
+    // Build ONE authoritative 3D subdivided road polyline shared by mesh AND physics!
+    const shared = buildSharedRoadPolyline({
+      id: road.id,
+      name: road.name,
+      highway: road.highway,
+      widthM: road.widthM,
+      isDirt,
+      isBridge: road.isBridge,
+      isTunnel: road.isTunnel,
+      layer: road.layer,
+      points: pts,
+      sampleTerrainHeight: elevation.sample,
+      maxSegmentLenM: 14,
+    });
+    for (const seg of shared.segments) {
+      surfaceSegments.push(seg);
+      if (seg.kind === 'bridge' || seg.kind === 'elevated_road') bridgeSegments++;
+    }
+
+    const geo = buildRoadRibbonGeometryFrom3D(shared.vertices, road.widthM);
     if (!geo) continue;
     geometries.push(geo);
 
     const mesh = new THREE.Mesh(geo, isDirt ? dirtRoadMat : isMajor ? majorRoadMat : minorRoadMat);
     mesh.receiveShadow = true;
     group.add(mesh);
+
+    // Conservative support piers beneath identified bridge / elevated decks
+    if (shared.kind === 'bridge' || shared.kind === 'elevated_road') {
+      for (let i = 1; i < shared.vertices.length - 1; i += 2) {
+        const v = shared.vertices[i];
+        const groundY = elevation.sample(v.x, v.z);
+        const h = v.y - groundY;
+        if (h > 1.4) {
+          const pier = new THREE.Mesh(pierGeo, bridgePierMat);
+          pier.scale.set(1, h, 1);
+          pier.position.set(v.x, groundY + h * 0.5, v.z);
+          pier.castShadow = true;
+          pier.receiveShadow = true;
+          group.add(pier);
+        }
+      }
+    }
   }
 
   // 4. Region-Aware Extruded OpenStreetMap Buildings with Window Facades + Roof Caps
@@ -568,6 +620,9 @@ export function buildRealWorldScene(
     return { nx: nx / len, ny: ny / len, nz: nz / len };
   };
 
+  const sampleSurface = (x: number, z: number, referenceY?: number): SurfaceQueryResult =>
+    queryAuthoritativeSurface(x, z, surfaceSegments, elevation.sample, referenceY);
+
   const sampleRoadAt = (x: number, z: number): RoadSample => sampleRoadNetwork(x, z, roadSpatial);
 
   const resolveBuildingCollision = (x: number, z: number, radius: number): BuildingCollisionResult =>
@@ -606,12 +661,14 @@ export function buildRealWorldScene(
     worldHalfSize: osm.radiusM,
     sampleHeight: elevation.sample,
     sampleTerrainNormal,
+    sampleSurface,
     sampleRoadAt,
     resolveBuildingCollision,
     roadGraph,
     findRoute,
     pickDestination,
     setRoadWetness,
+    surfaceStats: { subdividedSegments: surfaceSegments.length, bridgeSegments },
     windowMaterials,
     spawn,
     roadCount: osm.roads.length,

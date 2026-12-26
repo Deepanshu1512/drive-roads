@@ -8,6 +8,9 @@ export interface OsmRoad {
   lanes: number;
   widthM: number;
   oneway: boolean;
+  isBridge: boolean;
+  isTunnel: boolean;
+  layer: number;
   coords: LatLng[];
 }
 
@@ -143,6 +146,9 @@ export async function fetchOsmWorldData(origin: LatLng, radiusM = 400): Promise<
             lanes: parseInt(tags.lanes || '2', 10) || 2,
             widthM: roadWidthForHighway(tags.highway, tags),
             oneway: tags.oneway === 'yes',
+            isBridge: tags.bridge === 'yes' || tags.bridge === 'viaduct',
+            isTunnel: tags.tunnel === 'yes',
+            layer: parseInt(tags.layer || '0', 10) || 0,
             coords,
           });
         } else if (tags.building && coords.length >= 3) {

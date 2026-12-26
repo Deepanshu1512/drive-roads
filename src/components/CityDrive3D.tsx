@@ -19,11 +19,19 @@ import {
   stepVehiclePhysics,
   type VehiclePhysicsState,
 } from '../physics/vehiclePhysics';
+import {
+  createInitialSuspensionState,
+  stepFourWheelSuspension,
+} from '../physics/suspensionPhysics';
 import { VEHICLE_PHYSICS_SPECS, SURFACE_FRICTION, type SurfaceType } from '../physics/vehicleSpecs';
 import { loadElevationGrid } from '../world/demTerrain';
 import { fetchOsmWorldData } from '../world/osmOverpass';
 import { buildRealWorldScene, type BuiltRealWorld, type RouteResult } from '../world/realWorldBuilder';
 import { localToLatLng } from '../world/geo';
+import {
+  DEFAULT_STREAMING_CONFIG,
+  updateStreamingPlan,
+} from '../world/worldStreaming';
 import { createCarEffects, type CarEffectsSystem } from '../three/carEffects3D';
 import { createWeatherSystem, type WeatherSystem } from '../three/weather3D';
 import { createSkyAtmosphere, type SkyAtmosphereSystem } from '../three/skyAtmosphere3D';
@@ -59,6 +67,8 @@ interface HudState {
   redlineRpm: number;
   roadName: string;
   surfaceLabel: string;
+  groundedWheels: number;
+  airborne: boolean;
   lat: number;
   lng: number;
   elevationM: number;
@@ -165,6 +175,8 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     redlineRpm: 9000,
     roadName: spawnTarget.label,
     surfaceLabel: SURFACE_FRICTION.asphalt.label,
+    groundedWheels: 4,
+    airborne: false,
     lat: spawnTarget.lat,
     lng: spawnTarget.lng,
     elevationM: 0,
@@ -181,6 +193,8 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
 
   const simRef = useRef({
     state: createInitialPhysicsState(0, 0, 0),
+    suspension: createInitialSuspensionState(0, 0.24),
+    streamingQueued: 0,
     baseElevationM: 0,
     roadName: spawnTarget.label,
     surface: 'asphalt' as SurfaceType,
@@ -423,23 +437,25 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       }
 
       const world = worldRef.current;
-      const roadSample = world ? world.sampleRoadAt(st.x, st.z) : { onRoad: true, roadName: sim.roadName, surface: 'asphalt' as const };
+      const centerSurf = world ? world.sampleSurface(st.x, st.z, sim.suspension.bodyY) : null;
+      const baseSurface = centerSurf ? centerSurf.surfaceType : 'asphalt';
       const surface: SurfaceType =
         s.weather === 'snow'
           ? 'snow'
-          : roadSample.surface === 'sand'
+          : baseSurface === 'sand'
             ? 'sand'
-            : !roadSample.onRoad
+            : baseSurface === 'grass'
               ? 'grass'
               : s.weather === 'rain'
                 ? 'wet'
                 : 'asphalt';
       sim.surface = surface;
       if (world && sim.viewMode === 'map') {
-        sim.roadName = roadSample.onRoad ? roadSample.roadName : 'Off-Road';
+        const prefix = centerSurf?.elevated ? 'Bridge · ' : '';
+        sim.roadName = centerSurf ? `${prefix}${centerSurf.roadName}` : 'Off-Road';
       }
 
-      let groundY = 0.2;
+      let groundY = sim.suspension.bodyY;
       let event: { shifted: boolean; surface: SurfaceType; isDrifting: boolean; isBraking: boolean } = {
         shifted: false,
         surface,
@@ -498,23 +514,42 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             }
           }
 
-          groundY = world.sampleHeight(st.x, st.z) + 0.22;
+          // Four-wheel authoritative surface contact + suspension + airborne/landing physics
+          stepFourWheelSuspension(
+            sim.suspension,
+            { x: st.x, z: st.z, headingRad: st.headingRad },
+            {
+              wheelbaseM: spec.wheelbaseM,
+              trackWidthM: spec.trackWidthM,
+              restLengthM: 0.24,
+              maxTravelM: 0.34,
+              springStiffness: 68 * (spec.suspensionStiffnessN / 65000),
+              damperStrength: 13 * spec.suspensionDamping,
+            },
+            world.sampleSurface,
+            dt
+          );
 
-          // Align vehicle pitch & roll to actual DEM terrain slope
-          const fwdX = Math.sin(st.headingRad);
-          const fwdZ = -Math.cos(st.headingRad);
-          const rightX = Math.cos(st.headingRad);
-          const rightZ = Math.sin(st.headingRad);
-          const eps = 2.0;
-          const hFwd = world.sampleHeight(st.x + fwdX * eps, st.z + fwdZ * eps);
-          const hBack = world.sampleHeight(st.x - fwdX * eps, st.z - fwdZ * eps);
-          const hRight = world.sampleHeight(st.x + rightX * eps, st.z + rightZ * eps);
-          const hLeft = world.sampleHeight(st.x - rightX * eps, st.z - rightZ * eps);
-          const targetSlopePitch = Math.max(-0.42, Math.min(0.42, Math.atan2(hFwd - hBack, eps * 2)));
-          const targetSlopeRoll = Math.max(-0.42, Math.min(0.42, Math.atan2(hRight - hLeft, eps * 2)));
-          const slopeDamp = Math.min(1, dt * 10);
-          sim.slopePitch += (targetSlopePitch - sim.slopePitch) * slopeDamp;
-          sim.slopeRoll += (targetSlopeRoll - sim.slopeRoll) * slopeDamp;
+          groundY = sim.suspension.bodyY;
+          sim.slopePitch = sim.suspension.pitchRad;
+          sim.slopeRoll = sim.suspension.rollRad;
+
+          if (sim.suspension.lastLandingImpulse > 3.0) {
+            sim.shake = Math.min(0.42, sim.shake + sim.suspension.lastLandingImpulse * 0.04);
+          }
+
+          // Streaming lookahead telemetry (active single-tile prototype; multi-tile fetch pending)
+          const plan = updateStreamingPlan(
+            world.origin,
+            st.x,
+            st.z,
+            st.vx,
+            st.vz,
+            new Set<string>(),
+            [],
+            DEFAULT_STREAMING_CONFIG
+          );
+          sim.streamingQueued = plan.toLoad.length;
         }
 
         sim.distanceM += Math.hypot(st.x - prevX, st.z - prevZ);
@@ -648,6 +683,8 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           redlineRpm: spec.redlineRpm,
           roadName: sim.roadName,
           surfaceLabel: SURFACE_FRICTION[sim.surface].label,
+          groundedWheels: sim.suspension.groundedWheels,
+          airborne: sim.suspension.airborne,
           lat: geo.lat,
           lng: geo.lng,
           elevationM: Math.round(sim.baseElevationM + groundY),
@@ -790,7 +827,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       try {
         const origin = { lat: spawnTarget.lat, lng: spawnTarget.lng };
         const [elevation, osm] = await Promise.all([
-          loadElevationGrid(origin, 650, 64),
+          loadElevationGrid(origin, 650, 96),
           fetchOsmWorldData(origin, 400),
         ]);
         if (cancelled) return;
@@ -822,12 +859,14 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         built.windowMaterials.forEach(m => (m.emissiveIntensity = cfg.winI));
         built.setRoadWetness(settings.weather === 'rain' ? 0.92 : settings.weather === 'fog' ? 0.25 : 0);
 
-        // Snap car directly onto nearest REAL OSM road aligned to its tangent!
+        // Snap car directly onto nearest REAL OSM road aligned to its tangent & authoritative deck height!
         simRef.current.state = createInitialPhysicsState(
           built.spawn.x,
           built.spawn.z,
           built.spawn.headingRad
         );
+        const spawnSurf = built.sampleSurface(built.spawn.x, built.spawn.z);
+        simRef.current.suspension = createInitialSuspensionState(spawnSurf.height, 0.24);
         simRef.current.baseElevationM = elevation.baseElevationM;
         simRef.current.roadName = built.spawn.roadName;
 
@@ -1024,12 +1063,17 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   };
 
   const resetPosition = () => {
-    const sp = worldRef.current?.spawn;
+    const world = worldRef.current;
+    const sp = world?.spawn;
+    const sx = sp?.x ?? 0;
+    const sz = sp?.z ?? 0;
     simRef.current.state = createInitialPhysicsState(
-      sp?.x ?? 0,
-      sp?.z ?? 0,
+      sx,
+      sz,
       sp?.headingRad ?? 0
     );
+    const surf = world ? world.sampleSurface(sx, sz) : null;
+    simRef.current.suspension = createInitialSuspensionState(surf?.height ?? 0, 0.24);
     refuelAndRepair();
   };
 
@@ -1207,8 +1251,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             {hud.boosting && (
               <span className="hud-badge boost"><Flame size={11} /> NITRO</span>
             )}
+            {hud.airborne && <span className="hud-badge drift">AIRBORNE</span>}
             {hud.drifting && <span className="hud-badge drift">DRIFT {hud.slipDeg}°</span>}
-            <span className="hud-top">{hud.surfaceLabel}</span>
+            <span className="hud-top">{hud.surfaceLabel} · {hud.groundedWheels}/4</span>
             <span className="hud-top">{hud.rpm} RPM</span>
           </div>
           <div className="speedo-main">

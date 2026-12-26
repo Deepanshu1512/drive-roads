@@ -636,7 +636,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         const origin = { lat: spawnTarget.lat, lng: spawnTarget.lng };
         const [elevation, osm] = await Promise.all([
           loadElevationGrid(origin, 650, 64),
-          fetchOsmWorldData(origin, 520),
+          fetchOsmWorldData(origin, 400),
         ]);
         if (cancelled) return;
 

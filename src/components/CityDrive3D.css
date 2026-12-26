@@ -124,6 +124,66 @@
   transition: width 0.08s linear;
 }
 
+.icon-square-btn.warn {
+  border-color: #f97316;
+  color: #f97316;
+}
+
+.game-toast {
+  position: absolute;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  padding: 8px 14px;
+  background: rgba(12, 16, 20, 0.9);
+  border: 1px solid #d1fa61;
+  color: #d1fa61;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.72rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pause-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 45;
+  background: rgba(8, 12, 18, 0.65);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pause-card {
+  width: min(320px, 90vw);
+  padding: 22px;
+  background: #101419;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  text-align: center;
+}
+
+.pause-card h2 {
+  margin: 0 0 6px;
+  font-family: 'Space Grotesk', sans-serif;
+  letter-spacing: 0.18em;
+}
+
+.pause-card p {
+  margin: 0 0 18px;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.68rem;
+  color: #9aa79e;
+}
+
+.pause-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 @media (max-width: 960px) {
   .city3d-controls {
     top: 58px;

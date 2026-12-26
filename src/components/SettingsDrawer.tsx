@@ -1,7 +1,30 @@
 import React from 'react';
-import { CarFront, Gauge, Moon, RotateCcw, Sun, Sunrise, X } from 'lucide-react';
+import {
+  Camera,
+  CarFront,
+  CloudRain,
+  CloudSnow,
+  Gauge,
+  Moon,
+  RotateCcw,
+  Sun,
+  Sunrise,
+  Trophy,
+  Volume2,
+  VolumeX,
+  Wind,
+  X,
+} from 'lucide-react';
 import { CITY_PRESETS, type CarBrandSpec } from '../data/cars';
-import type { GameSettings, PhysicsMode, TimeOfDay } from '../types/settings';
+import {
+  ACHIEVEMENTS,
+  type CameraView,
+  type GameSettings,
+  type PhysicsMode,
+  type PlayerProfile,
+  type TimeOfDay,
+} from '../types/gameState';
+import type { WeatherMode } from '../three/weather3D';
 import './SettingsDrawer.css';
 
 interface SettingsDrawerProps {
@@ -16,6 +39,7 @@ interface SettingsDrawerProps {
   onSelectCity: (cityId: string) => void;
   settings: GameSettings;
   onUpdateSettings: (patch: Partial<GameSettings>) => void;
+  profile: PlayerProfile;
   onResetDefaults: () => void;
 }
 
@@ -31,9 +55,11 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onSelectCity,
   settings,
   onUpdateSettings,
+  profile,
   onResetDefaults,
 }) => {
   if (!open) return null;
+  const level = Math.floor(profile.xp / 250) + 1;
 
   return (
     <div className="settings-backdrop" onClick={onClose}>
@@ -45,14 +71,9 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
         <div className="settings-header">
           <div>
             <h2>SETTINGS</h2>
-            <span>VEHICLE · PHYSICS · WORLD</span>
+            <span>LVL {level} · ${profile.credits.toLocaleString()} · {profile.totalDistanceKm.toFixed(1)} KM</span>
           </div>
-          <button
-            type="button"
-            className="settings-close"
-            onClick={onClose}
-            aria-label="Close settings"
-          >
+          <button type="button" className="settings-close" onClick={onClose} aria-label="Close settings">
             <X size={18} />
           </button>
         </div>
@@ -76,7 +97,10 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     <div className="vehicle-card-top">
                       <span
                         className="vehicle-type-tag"
-                        style={{ color: active ? '#10140d' : v.accentColor, backgroundColor: active ? '#d1fa61' : 'rgba(255,255,255,0.08)' }}
+                        style={{
+                          color: active ? '#10140d' : v.accentColor,
+                          backgroundColor: active ? '#d1fa61' : 'rgba(255,255,255,0.08)',
+                        }}
                       >
                         {v.vehicleType.toUpperCase()}
                       </span>
@@ -88,7 +112,6 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 );
               })}
             </div>
-
             {selectedBrand.paintable && (
               <div className="paint-row">
                 <span>Exterior Paint</span>
@@ -125,12 +148,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 </button>
               ))}
             </div>
-
             <label className="slider-row">
-              <div>
-                <span>Tire Grip</span>
-                <strong>{settings.tireGrip.toFixed(2)}x</strong>
-              </div>
+              <div><span>Tire Grip</span><strong>{settings.tireGrip.toFixed(2)}x</strong></div>
               <input
                 type="range"
                 min={0.4}
@@ -140,12 +159,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 onChange={e => onUpdateSettings({ tireGrip: parseFloat(e.target.value) })}
               />
             </label>
-
             <label className="slider-row">
-              <div>
-                <span>Steering Sensitivity</span>
-                <strong>{settings.steerSensitivity.toFixed(2)}x</strong>
-              </div>
+              <div><span>Steering Sensitivity</span><strong>{settings.steerSensitivity.toFixed(2)}x</strong></div>
               <input
                 type="range"
                 min={0.6}
@@ -155,27 +170,23 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 onChange={e => onUpdateSettings({ steerSensitivity: parseFloat(e.target.value) })}
               />
             </label>
-
             <label className="slider-row">
-              <div>
-                <span>Camera Distance</span>
-                <strong>{settings.cameraDistance.toFixed(1)} m</strong>
-              </div>
+              <div><span>Traffic AI Density</span><strong>{Math.round(settings.trafficDensity * 100)}%</strong></div>
               <input
                 type="range"
-                min={6.5}
-                max={16}
-                step={0.5}
-                value={settings.cameraDistance}
-                onChange={e => onUpdateSettings({ cameraDistance: parseFloat(e.target.value) })}
+                min={0}
+                max={1}
+                step={0.1}
+                value={settings.trafficDensity}
+                onChange={e => onUpdateSettings({ trafficDensity: parseFloat(e.target.value) })}
               />
             </label>
           </section>
 
-          {/* WORLD & ATMOSPHERE */}
+          {/* WEATHER & LIGHTING */}
           <section className="settings-section">
             <div className="section-label">
-              <Sun size={13} /> LIGHTING & CITY
+              <CloudRain size={13} /> WEATHER & LIGHTING
             </div>
             <div className="segmented-row">
               {([
@@ -193,7 +204,23 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 </button>
               ))}
             </div>
-
+            <div className="segmented-row" style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}>
+              {([
+                { id: 'clear', icon: <Sun size={11} />, label: 'CLR' },
+                { id: 'rain', icon: <CloudRain size={11} />, label: 'RAIN' },
+                { id: 'fog', icon: <Wind size={11} />, label: 'FOG' },
+                { id: 'snow', icon: <CloudSnow size={11} />, label: 'SNOW' },
+              ] as Array<{ id: WeatherMode; icon: React.ReactNode; label: string }>).map(w => (
+                <button
+                  key={w.id}
+                  type="button"
+                  className={settings.weather === w.id ? 'active' : ''}
+                  onClick={() => onUpdateSettings({ weather: w.id })}
+                >
+                  {w.icon} {w.label}
+                </button>
+              ))}
+            </div>
             <div className="city-pills">
               {CITY_PRESETS.map(c => (
                 <button
@@ -208,10 +235,70 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             </div>
           </section>
 
-          {/* HUD & TOGGLES */}
+          {/* CAMERA & AUDIO */}
           <section className="settings-section">
-            <div className="section-label">HUD & EFFECTS</div>
+            <div className="section-label">
+              <Camera size={13} /> CAMERA & AUDIO
+            </div>
+            <div className="segmented-row">
+              {(['chase', 'hood', 'roof'] as CameraView[]).map(v => (
+                <button
+                  key={v}
+                  type="button"
+                  className={settings.cameraView === v ? 'active' : ''}
+                  onClick={() => onUpdateSettings({ cameraView: v })}
+                >
+                  {v.toUpperCase()}
+                </button>
+              ))}
+            </div>
+            <label className="slider-row">
+              <div><span>Camera Distance</span><strong>{settings.cameraDistance.toFixed(1)} m</strong></div>
+              <input
+                type="range"
+                min={6.5}
+                max={16}
+                step={0.5}
+                value={settings.cameraDistance}
+                onChange={e => onUpdateSettings({ cameraDistance: parseFloat(e.target.value) })}
+              />
+            </label>
             <div className="toggle-list">
+              <label className="toggle-item">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  {settings.audioEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+                  Engine & Drift Audio
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.audioEnabled}
+                  onChange={e => onUpdateSettings({ audioEnabled: e.target.checked })}
+                />
+              </label>
+              <label className="toggle-item">
+                <span>Headlights (L)</span>
+                <input
+                  type="checkbox"
+                  checked={settings.headlightsOn}
+                  onChange={e => onUpdateSettings({ headlightsOn: e.target.checked })}
+                />
+              </label>
+              <label className="toggle-item">
+                <span>Fuel Consumption</span>
+                <input
+                  type="checkbox"
+                  checked={settings.fuelEnabled}
+                  onChange={e => onUpdateSettings({ fuelEnabled: e.target.checked })}
+                />
+              </label>
+              <label className="toggle-item">
+                <span>Impact Damage</span>
+                <input
+                  type="checkbox"
+                  checked={settings.damageEnabled}
+                  onChange={e => onUpdateSettings({ damageEnabled: e.target.checked })}
+                />
+              </label>
               <label className="toggle-item">
                 <span>Impact Camera Shake</span>
                 <input
@@ -236,6 +323,28 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   onChange={e => onUpdateSettings({ showSpeedometer: e.target.checked })}
                 />
               </label>
+            </div>
+          </section>
+
+          {/* ACHIEVEMENTS */}
+          <section className="settings-section">
+            <div className="section-label">
+              <Trophy size={13} /> ACHIEVEMENTS ({profile.unlockedAchievements.length}/{ACHIEVEMENTS.length})
+            </div>
+            <div className="vehicle-grid">
+              {ACHIEVEMENTS.map(a => {
+                const done = profile.unlockedAchievements.includes(a.id);
+                return (
+                  <div
+                    key={a.id}
+                    className={`vehicle-card ${done ? 'active' : ''}`}
+                    style={{ opacity: done ? 1 : 0.6 }}
+                  >
+                    <strong>{done ? '✓ ' : ''}{a.title}</strong>
+                    <small>{a.desc} · +{a.xp} XP</small>
+                  </div>
+                );
+              })}
             </div>
           </section>
         </div>

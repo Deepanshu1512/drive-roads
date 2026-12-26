@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { Flame, Fuel, Pause, Play, RotateCcw, SlidersHorizontal, Trophy, Wrench } from 'lucide-react';
 import type { CarBrandSpec } from '../data/cars';
 import {
@@ -12,6 +13,16 @@ import {
   type PlayerProfile,
   type TimeOfDay,
 } from '../types/gameState';
+import {
+  createInitialPhysicsState,
+  stepVehiclePhysics,
+  type VehiclePhysicsState,
+} from '../physics/vehiclePhysics';
+import {
+  SURFACE_FRICTION,
+  VEHICLE_PHYSICS_SPECS,
+  type SurfaceType,
+} from '../physics/vehicleSpecs';
 import { buildCity3D, type City3DResult } from '../three/buildCity3D';
 import { createCarEffects, type CarEffectsSystem } from '../three/carEffects3D';
 import { createWeatherSystem, type WeatherSystem } from '../three/weather3D';
@@ -41,6 +52,10 @@ interface LoadedCarAsset {
 interface HudState {
   speedKmh: number;
   gear: string;
+  rpm: number;
+  redlineRpm: number;
+  surfaceLabel: string;
+  frontLoadPct: number;
   slipDeg: number;
   nitroPct: number;
   fuelPct: number;
@@ -49,17 +64,6 @@ interface HudState {
   topSpeedKmh: number;
   boosting: boolean;
   drifting: boolean;
-}
-
-function computeGear(speedKmh: number): string {
-  if (speedKmh < -2) return 'R';
-  if (Math.abs(speedKmh) < 2) return 'N';
-  if (speedKmh < 45) return '1';
-  if (speedKmh < 90) return '2';
-  if (speedKmh < 145) return '3';
-  if (speedKmh < 205) return '4';
-  if (speedKmh < 265) return '5';
-  return '6';
 }
 
 function normalizeModel(root: THREE.Object3D, spec: CarBrandSpec): THREE.Group {
@@ -83,6 +87,29 @@ function normalizeModel(root: THREE.Object3D, spec: CarBrandSpec): THREE.Group {
   return wrapper;
 }
 
+function detectSurface(
+  x: number,
+  z: number,
+  weather: GameSettings['weather'],
+  cityId: string,
+  city: City3DResult | null
+): SurfaceType {
+  if (weather === 'snow') return 'snow';
+  if (weather === 'rain') return 'wet';
+  if (city) {
+    // Check if near any N-S or E-W road corridor
+    const halfRoad = city.roadWidth / 2 + 1.2;
+    for (let i = -2; i <= 2; i++) {
+      const roadCoord = i * city.blockSpacing;
+      if (Math.abs(x - roadCoord) <= halfRoad || Math.abs(z - roadCoord) <= halfRoad) {
+        return 'asphalt';
+      }
+    }
+    return cityId === 'dubai' ? 'sand' : 'grass';
+  }
+  return 'asphalt';
+}
+
 const SKY_COLORS: Record<
   TimeOfDay,
   { bg: number; fog: number; fogNear: number; fogFar: number; sun: number; sunI: number; hemiI: number; winI: number; lampI: number; exposure: number }
@@ -92,10 +119,10 @@ const SKY_COLORS: Record<
   night: { bg: 0x0c1424, fog: 0x111c33, fogNear: 48, fogFar: 185, sun: 0x8aa8e8, sunI: 0.45, hemiI: 0.38, winI: 1.75, lampI: 2.6, exposure: 1.12 },
 };
 
-const MODE_MULT: Record<GameSettings['physicsMode'], { grip: number; accel: number; turn: number }> = {
-  arcade: { grip: 1.15, accel: 1.1, turn: 1.08 },
-  drift: { grip: 0.42, accel: 1.12, turn: 1.24 },
-  realistic: { grip: 0.92, accel: 0.95, turn: 0.96 },
+const MODE_GRIP: Record<GameSettings['physicsMode'], number> = {
+  arcade: 1.15,
+  drift: 0.42,
+  realistic: 1.0,
 };
 
 const CAM_ORDER: CameraView[] = ['chase', 'hood', 'roof'];
@@ -140,7 +167,11 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   const [toast, setToast] = useState<string | null>(null);
   const [hud, setHud] = useState<HudState>({
     speedKmh: 0,
-    gear: 'N',
+    gear: '1',
+    rpm: 1000,
+    redlineRpm: 9000,
+    surfaceLabel: 'DRY ASPHALT',
+    frontLoadPct: 50,
     slipDeg: 0,
     nitroPct: 100,
     fuelPct: 100,
@@ -151,13 +182,25 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     drifting: false,
   });
 
-  const physRef = useRef({
-    x: 0,
-    z: 22,
-    vx: 0,
-    vz: 0,
-    headingRad: 0,
-    steerVisual: 0,
+  const simRef = useRef<{
+    state: VehiclePhysicsState;
+    nitro: number;
+    fuel: number;
+    damage: number;
+    shake: number;
+    distanceM: number;
+    sessionSavedDistM: number;
+    topSpeedKmh: number;
+    keys: Set<string>;
+    touch: { up: boolean; down: boolean; left: boolean; right: boolean; drift: boolean; boost: boolean };
+    brand: CarBrandSpec;
+    cityId: string;
+    viewMode: ViewMode;
+    settings: GameSettings;
+    paused: boolean;
+    unlocked: Set<string>;
+  }>({
+    state: createInitialPhysicsState(0, 22, 0),
     nitro: 100,
     fuel: 100,
     damage: 0,
@@ -168,19 +211,21 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     keys: new Set<string>(),
     touch: { up: false, down: false, left: false, right: false, drift: false, boost: false },
     brand: selectedBrand,
+    cityId: activeCityId,
     viewMode,
     settings,
     paused: false,
     unlocked: new Set<string>(profile.unlockedAchievements),
   });
 
-  physRef.current.brand = selectedBrand;
-  physRef.current.viewMode = viewMode;
-  physRef.current.settings = settings;
-  physRef.current.paused = paused;
+  simRef.current.brand = selectedBrand;
+  simRef.current.cityId = activeCityId;
+  simRef.current.viewMode = viewMode;
+  simRef.current.settings = settings;
+  simRef.current.paused = paused;
 
   const unlockAchievement = (id: string) => {
-    const p = physRef.current;
+    const p = simRef.current;
     if (p.unlocked.has(id)) return;
     const def = ACHIEVEMENTS.find(a => a.id === id);
     if (!def) return;
@@ -195,12 +240,10 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     }));
   };
 
-  // Sync audio enabled toggle
   useEffect(() => {
     soundRef.current?.start(settings.audioEnabled);
   }, [settings.audioEnabled]);
 
-  // 1. Setup Three.js World, Weather, Traffic AI, Audio & Loop
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -232,6 +275,11 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
+    // Photorealistic PBR reflections via RoomEnvironment + PMREMGenerator
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environment = envTex;
+
     const hemi = new THREE.HemisphereLight(0xeef6ff, 0x2d3b4e, cfg.hemiI);
     scene.add(hemi);
     hemiRef.current = hemi;
@@ -252,7 +300,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     sunRef.current = sun;
 
     const carPivot = new THREE.Group();
-    carPivot.position.set(physRef.current.x, 0.06, physRef.current.z);
+    carPivot.position.set(simRef.current.state.x, 0.06, simRef.current.state.z);
     const carTilt = new THREE.Group();
     carPivot.add(carTilt);
     scene.add(carPivot);
@@ -302,20 +350,18 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         return;
       }
       if (e.code === 'KeyC') {
-        const cur = physRef.current.settings.cameraView;
+        const cur = simRef.current.settings.cameraView;
         const next = CAM_ORDER[(CAM_ORDER.indexOf(cur) + 1) % CAM_ORDER.length];
         onUpdateSettings({ cameraView: next });
         return;
       }
       if (e.code === 'KeyL') {
-        onUpdateSettings({ headlightsOn: !physRef.current.settings.headlightsOn });
+        onUpdateSettings({ headlightsOn: !simRef.current.settings.headlightsOn });
         return;
       }
-      physRef.current.keys.add(e.code);
+      simRef.current.keys.add(e.code);
     };
-    const onKeyUp = (e: KeyboardEvent) => {
-      physRef.current.keys.delete(e.code);
-    };
+    const onKeyUp = (e: KeyboardEvent) => simRef.current.keys.delete(e.code);
     window.addEventListener('keydown', onKeyDown, { passive: false });
     window.addEventListener('keyup', onKeyUp);
 
@@ -339,209 +385,180 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       const dt = Math.min((now - last) / 1000, 0.05);
       last = now;
 
-      const p = physRef.current;
-      const s = p.settings;
-      if (p.paused) {
+      const sim = simRef.current;
+      const st = sim.state;
+      const s = sim.settings;
+      if (sim.paused) {
         sound.update(0, false, false, false, s.audioVolume);
         renderer.render(scene, camera);
         return;
       }
 
-      const m = MODE_MULT[s.physicsMode];
-      const keys = p.keys;
-
-      const hasFuel = !s.fuelEnabled || p.fuel > 0.2;
-      const throttle = (keys.has('KeyW') || keys.has('ArrowUp') || p.touch.up) && hasFuel;
-      const brake = keys.has('KeyS') || keys.has('ArrowDown') || p.touch.down;
-      const left = keys.has('KeyA') || keys.has('ArrowLeft') || p.touch.left;
-      const right = keys.has('KeyD') || keys.has('ArrowRight') || p.touch.right;
-      const handbrake = keys.has('Space') || p.touch.drift;
-      const wantsBoost = (keys.has('ShiftLeft') || keys.has('ShiftRight') || p.touch.boost) && throttle;
-      const boosting = wantsBoost && p.nitro > 1.5;
+      const spec = VEHICLE_PHYSICS_SPECS[sim.brand.id] ?? VEHICLE_PHYSICS_SPECS.ferrari;
+      const keys = sim.keys;
+      const hasFuel = !s.fuelEnabled || sim.fuel > 0.2;
+      const throttle = ((keys.has('KeyW') || keys.has('ArrowUp') || sim.touch.up) && hasFuel) ? 1 : 0;
+      const brake = (keys.has('KeyS') || keys.has('ArrowDown') || sim.touch.down) ? 1 : 0;
+      const left = (keys.has('KeyA') || keys.has('ArrowLeft') || sim.touch.left) ? -1 : 0;
+      const right = (keys.has('KeyD') || keys.has('ArrowRight') || sim.touch.right) ? 1 : 0;
+      const handbrake = keys.has('Space') || sim.touch.drift;
+      const wantsBoost = (keys.has('ShiftLeft') || keys.has('ShiftRight') || sim.touch.boost) && throttle > 0;
+      const boosting = wantsBoost && sim.nitro > 1.5;
 
       if (boosting) {
-        p.nitro = Math.max(0, p.nitro - dt * 28);
+        sim.nitro = Math.max(0, sim.nitro - dt * 28);
         unlockAchievement('nitro_burn');
       } else {
-        p.nitro = Math.min(100, p.nitro + dt * 11);
+        sim.nitro = Math.min(100, sim.nitro + dt * 11);
       }
 
-      if (s.fuelEnabled && throttle && p.viewMode === 'map') {
-        p.fuel = Math.max(0, p.fuel - dt * (boosting ? 1.8 : 0.65));
+      if (s.fuelEnabled && throttle > 0 && sim.viewMode === 'map') {
+        sim.fuel = Math.max(0, sim.fuel - dt * (boosting ? 1.8 : 0.6));
       }
 
-      const fwdX = Math.sin(p.headingRad);
-      const fwdZ = -Math.cos(p.headingRad);
-      const rightX = Math.cos(p.headingRad);
-      const rightZ = Math.sin(p.headingRad);
+      const city = cityRef.current;
+      const surface = detectSurface(st.x, st.z, s.weather, sim.cityId, city);
 
-      let vForward = p.vx * fwdX + p.vz * fwdZ;
-      let vLateral = p.vx * rightX + p.vz * rightZ;
-      const isBraking = brake && vForward > 1.5;
+      let event = { shifted: false, surface, isDrifting: false, isBraking: false };
 
-      if (p.viewMode === 'map') {
-        const damageSpeedPenalty = s.damageEnabled ? 1 - (p.damage / 100) * 0.28 : 1;
-        const maxMs = (p.brand.maxSpeedKmh * damageSpeedPenalty * (boosting ? 1.28 : 1.0)) / 3.6;
-        const speedRatio = Math.min(1, Math.abs(vForward) / Math.max(maxMs, 1));
-        const torqueMult = 1.18 - speedRatio * 0.45;
-        const accelForce = (p.brand.accel / 3.6) * m.accel * torqueMult * (boosting ? 1.75 : 1.0);
+      if (sim.viewMode === 'map') {
+        const prevX = st.x;
+        const prevZ = st.z;
 
-        if (throttle) {
-          vForward += accelForce * dt;
-        } else if (brake) {
-          if (vForward > 1) vForward -= (p.brand.accel / 3.6) * p.brand.brakePower * dt;
-          else vForward -= (p.brand.accel / 3.6) * 0.6 * dt;
-        } else {
-          const dragCoeff = 0.65 + (1400 / p.brand.massKg) * 0.25;
-          vForward *= Math.max(0, 1 - dragCoeff * dt);
-          if (Math.abs(vForward) < 0.08) vForward = 0;
-        }
+        event = stepVehiclePhysics(
+          st,
+          spec,
+          {
+            throttle,
+            brake,
+            steer: left + right,
+            handbrake,
+            boost: boosting,
+            surface,
+            gripMultiplier: s.tireGrip,
+            steerSensitivity: s.steerSensitivity,
+            modeGripFactor: MODE_GRIP[s.physicsMode],
+            damagePenalty: s.damageEnabled ? 1 - (sim.damage / 100) * 0.28 : 1,
+          },
+          dt
+        );
 
-        if (handbrake) vForward *= Math.max(0, 1 - 1.35 * dt);
-        vForward = Math.max(-maxMs * 0.28, Math.min(maxMs, vForward));
+        if (event.shifted) sound.triggerShift();
 
-        const steerInput = (left ? -1 : 0) + (right ? 1 : 0);
-        p.steerVisual += (steerInput * 0.5 - p.steerVisual) * Math.min(dt * 12, 1);
-
-        if (Math.abs(vForward) > 0.35 || Math.abs(vLateral) > 0.8) {
-          const dir = vForward >= -0.1 ? 1 : -1;
-          const speedFactor = Math.min(1, Math.hypot(vForward, vLateral) / 10);
-          const turnRate = (handbrake ? 2.5 : 1.75) * p.brand.handling * m.turn * s.steerSensitivity * speedFactor;
-          p.headingRad += steerInput * turnRate * dir * dt;
-        }
-
-        const weatherGrip = weather.gripMultiplier(s.weather);
-        const effectiveGrip = p.brand.grip * s.tireGrip * m.grip * weatherGrip * (handbrake ? 0.18 : 1.0);
-        vLateral *= Math.max(0, 1 - effectiveGrip * dt);
-
-        const nFwdX = Math.sin(p.headingRad);
-        const nFwdZ = -Math.cos(p.headingRad);
-        const nRightX = Math.cos(p.headingRad);
-        const nRightZ = Math.sin(p.headingRad);
-        p.vx = nFwdX * vForward + nRightX * vLateral;
-        p.vz = nFwdZ * vForward + nRightZ * vLateral;
-
-        let nextX = p.x + p.vx * dt;
-        let nextZ = p.z + p.vz * dt;
-
-        const city = cityRef.current;
+        // Building & world-bound collision resolution
         if (city) {
           const bound = city.worldHalfSize - 2.5;
-          if (nextX < -bound || nextX > bound) {
-            const impact = Math.abs(p.vx);
-            nextX = Math.max(-bound, Math.min(bound, nextX));
-            p.vx *= -0.35;
-            if (impact > 4 && s.cameraShake) p.shake = Math.min(1, impact / 22);
-            if (impact > 6 && s.damageEnabled) p.damage = Math.min(100, p.damage + impact * 0.25);
+          if (st.x < -bound || st.x > bound) {
+            const impact = Math.abs(st.vx);
+            st.x = Math.max(-bound, Math.min(bound, st.x));
+            st.vx *= -0.35;
+            if (impact > 4 && s.cameraShake) sim.shake = Math.min(1, impact / 22);
+            if (impact > 6 && s.damageEnabled) sim.damage = Math.min(100, sim.damage + impact * 0.25);
           }
-          if (nextZ < -bound || nextZ > bound) {
-            const impact = Math.abs(p.vz);
-            nextZ = Math.max(-bound, Math.min(bound, nextZ));
-            p.vz *= -0.35;
-            if (impact > 4 && s.cameraShake) p.shake = Math.min(1, impact / 22);
-            if (impact > 6 && s.damageEnabled) p.damage = Math.min(100, p.damage + impact * 0.25);
+          if (st.z < -bound || st.z > bound) {
+            const impact = Math.abs(st.vz);
+            st.z = Math.max(-bound, Math.min(bound, st.z));
+            st.vz *= -0.35;
+            if (impact > 4 && s.cameraShake) sim.shake = Math.min(1, impact / 22);
+            if (impact > 6 && s.damageEnabled) sim.damage = Math.min(100, sim.damage + impact * 0.25);
           }
 
-          const carRad = p.brand.id === 'truck' ? 2.1 : 1.65;
+          const carRad = sim.brand.id === 'truck' ? 2.1 : 1.65;
           for (const box of city.colliders) {
             if (
-              nextX + carRad > box.minX &&
-              nextX - carRad < box.maxX &&
-              nextZ + carRad > box.minZ &&
-              nextZ - carRad < box.maxZ
+              st.x + carRad > box.minX &&
+              st.x - carRad < box.maxX &&
+              st.z + carRad > box.minZ &&
+              st.z - carRad < box.maxZ
             ) {
-              const overlapL = nextX + carRad - box.minX;
-              const overlapR = box.maxX - (nextX - carRad);
-              const overlapT = nextZ + carRad - box.minZ;
-              const overlapB = box.maxZ - (nextZ - carRad);
+              const overlapL = st.x + carRad - box.minX;
+              const overlapR = box.maxX - (st.x - carRad);
+              const overlapT = st.z + carRad - box.minZ;
+              const overlapB = box.maxZ - (st.z - carRad);
               const minOverlap = Math.min(overlapL, overlapR, overlapT, overlapB);
               let impact = 0;
               if (minOverlap === overlapL) {
-                nextX = box.minX - carRad;
-                impact = Math.abs(p.vx);
-                p.vx *= -0.38;
-                p.vz *= 0.85;
+                st.x = box.minX - carRad;
+                impact = Math.abs(st.vx);
+                st.vx *= -0.38;
+                st.vz *= 0.85;
               } else if (minOverlap === overlapR) {
-                nextX = box.maxX + carRad;
-                impact = Math.abs(p.vx);
-                p.vx *= -0.38;
-                p.vz *= 0.85;
+                st.x = box.maxX + carRad;
+                impact = Math.abs(st.vx);
+                st.vx *= -0.38;
+                st.vz *= 0.85;
               } else if (minOverlap === overlapT) {
-                nextZ = box.minZ - carRad;
-                impact = Math.abs(p.vz);
-                p.vz *= -0.38;
-                p.vx *= 0.85;
+                st.z = box.minZ - carRad;
+                impact = Math.abs(st.vz);
+                st.vz *= -0.38;
+                st.vx *= 0.85;
               } else {
-                nextZ = box.maxZ + carRad;
-                impact = Math.abs(p.vz);
-                p.vz *= -0.38;
-                p.vx *= 0.85;
+                st.z = box.maxZ + carRad;
+                impact = Math.abs(st.vz);
+                st.vz *= -0.38;
+                st.vx *= 0.85;
               }
-              if (impact > 4 && s.cameraShake) p.shake = Math.min(1, p.shake + impact / 20);
-              if (impact > 6 && s.damageEnabled) p.damage = Math.min(100, p.damage + impact * 0.3);
+              if (impact > 4 && s.cameraShake) sim.shake = Math.min(1, sim.shake + impact / 20);
+              if (impact > 6 && s.damageEnabled) sim.damage = Math.min(100, sim.damage + impact * 0.3);
             }
           }
 
-          // Update AI Traffic Cars & collision check
-          const hitCar = trafficRef.current?.update(dt, nextX, nextZ, city.worldHalfSize, s.trafficDensity);
+          const hitCar = trafficRef.current?.update(dt, st.x, st.z, city.worldHalfSize, s.trafficDensity);
           if (hitCar) {
-            const impact = Math.hypot(p.vx, p.vz);
-            p.vx *= -0.45;
-            p.vz *= -0.45;
-            if (s.cameraShake) p.shake = Math.min(1, 0.55 + impact / 25);
-            if (s.damageEnabled) p.damage = Math.min(100, p.damage + 4);
+            const impact = st.speedMs;
+            st.vx *= -0.45;
+            st.vz *= -0.45;
+            if (s.cameraShake) sim.shake = Math.min(1, 0.55 + impact / 25);
+            if (s.damageEnabled) sim.damage = Math.min(100, sim.damage + 4);
           }
         }
 
-        const stepDist = Math.hypot(nextX - p.x, nextZ - p.z);
-        p.distanceM += stepDist;
-        p.x = nextX;
-        p.z = nextZ;
-
-        const totalSpeedMs = Math.hypot(p.vx, p.vz);
-        const speedKmh = totalSpeedMs * 3.6;
-        if (speedKmh > p.topSpeedKmh) p.topSpeedKmh = speedKmh;
+        sim.distanceM += Math.hypot(st.x - prevX, st.z - prevZ);
+        const speedKmh = st.speedMs * 3.6;
+        if (speedKmh > sim.topSpeedKmh) sim.topSpeedKmh = speedKmh;
         if (speedKmh >= 200) unlockAchievement('speed_200');
-        if (p.distanceM >= 1000) unlockAchievement('first_km');
+        if (sim.distanceM >= 1000) unlockAchievement('first_km');
         if (s.timeOfDay === 'night' && speedKmh > 10) unlockAchievement('night_rider');
+        if (event.isDrifting && st.slipDeg >= 30) unlockAchievement('drifter');
 
-        carPivot.position.set(p.x, 0.06, p.z);
-        carPivot.rotation.y = -p.headingRad;
-
-        const bounce = p.brand.suspensionBounce;
-        const targetPitch = (throttle ? 0.032 : isBraking ? -0.048 : 0) * bounce * (boosting ? 1.45 : 1);
-        const targetRoll = (-vLateral * 0.008 - p.steerVisual * 0.05) * bounce;
-        carTilt.rotation.x += (targetPitch - carTilt.rotation.x) * Math.min(dt * 10, 1);
-        carTilt.rotation.z += (targetRoll - carTilt.rotation.z) * Math.min(dt * 10, 1);
+        // Apply separated physical state to visual 3D rig
+        carPivot.position.set(st.x, 0.06, st.z);
+        carPivot.rotation.y = -st.headingRad;
+        carTilt.rotation.x = st.pitchRad;
+        carTilt.rotation.z = st.rollRad;
 
         const asset = activeAssetRef.current;
         if (asset) {
           for (const w of asset.wheels) {
-            w.rotation.x -= (vForward / 0.34) * dt * 0.85;
+            w.rotation.x = st.wheelAngleRad;
           }
         }
 
-        p.shake = Math.max(0, p.shake - dt * 2.8);
-        const shakeAmt = s.cameraShake ? p.shake * 0.45 : 0;
+        // Camera rig driven by speed & physics
+        const nFwdX = Math.sin(st.headingRad);
+        const nFwdZ = -Math.cos(st.headingRad);
+        sim.shake = Math.max(0, sim.shake - dt * 2.8);
+        const shakeAmt = s.cameraShake ? sim.shake * 0.45 : 0;
         const shakeX = (Math.random() - 0.5) * shakeAmt;
         const shakeY = (Math.random() - 0.5) * shakeAmt;
 
         if (s.cameraView === 'hood') {
-          camera.position.set(p.x + nFwdX * 0.65 + shakeX * 0.3, 1.55 + shakeY * 0.3, p.z + nFwdZ * 0.65);
-          camera.lookAt(p.x + nFwdX * 22, 1.3, p.z + nFwdZ * 22);
+          camera.position.set(st.x + nFwdX * 0.65 + shakeX * 0.3, 1.55 + shakeY * 0.3, st.z + nFwdZ * 0.65);
+          camera.lookAt(st.x + nFwdX * 22, 1.3, st.z + nFwdZ * 22);
         } else if (s.cameraView === 'roof') {
-          const desiredRoof = new THREE.Vector3(p.x - nFwdX * 14, 15.5, p.z - nFwdZ * 14);
-          camera.position.lerp(desiredRoof, Math.min(dt * 6, 1));
-          camera.lookAt(p.x + nFwdX * 4, 0.8, p.z + nFwdZ * 4);
+          camera.position.lerp(new THREE.Vector3(st.x - nFwdX * 14, 15.5, st.z - nFwdZ * 14), Math.min(dt * 6, 1));
+          camera.lookAt(st.x + nFwdX * 4, 0.8, st.z + nFwdZ * 4);
         } else {
-          const camBack = s.cameraDistance + Math.min(2.5, totalSpeedMs * 0.038);
-          const desiredCam = new THREE.Vector3(
-            p.x - nFwdX * camBack + shakeX,
-            3.9 + s.cameraDistance * 0.08 + shakeY,
-            p.z - nFwdZ * camBack
+          const camBack = s.cameraDistance + Math.min(2.5, st.speedMs * 0.038);
+          camera.position.lerp(
+            new THREE.Vector3(
+              st.x - nFwdX * camBack + shakeX,
+              3.9 + s.cameraDistance * 0.08 + shakeY,
+              st.z - nFwdZ * camBack
+            ),
+            Math.min(dt * 7.5, 1)
           );
-          camera.position.lerp(desiredCam, Math.min(dt * 7.5, 1));
-          camera.lookAt(p.x + nFwdX * 8, 1.35, p.z + nFwdZ * 8);
+          camera.lookAt(st.x + nFwdX * 8, 1.35, st.z + nFwdZ * 8);
         }
 
         const targetFov = 50 + Math.min(15, (speedKmh / 260) * 12) + (boosting ? 6 : 0);
@@ -552,54 +569,53 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         controls.enabled = true;
         carPivot.rotation.y += dt * 0.28;
         carTilt.rotation.set(0, 0, 0);
-        controls.target.set(p.x, 1.0, p.z);
+        controls.target.set(st.x, 1.0, st.z);
         controls.update();
       }
-
-      const slipDeg =
-        Math.hypot(vForward, vLateral) > 2
-          ? Math.abs((Math.atan2(vLateral, Math.abs(vForward) + 0.1) * 180) / Math.PI)
-          : 0;
-      const isDrifting = (handbrake || slipDeg > 14) && Math.hypot(p.vx, p.vz) > 5;
-      if (isDrifting && slipDeg >= 30) unlockAchievement('drifter');
 
       effects.update({
         dt,
         carPos: carPivot.position,
-        headingRad: p.headingRad,
-        speedMs: Math.hypot(p.vx, p.vz),
+        headingRad: st.headingRad,
+        speedMs: st.speedMs,
         boosting,
-        braking: isBraking,
-        drifting: isDrifting,
+        braking: event.isBraking,
+        drifting: event.isDrifting,
         isNightOrSunset: s.headlightsOn && s.timeOfDay !== 'day',
       });
 
       weather.update(dt, carPivot.position, s.weather);
-
-      const speedRatio = Math.hypot(p.vx, p.vz) / Math.max(p.brand.maxSpeedKmh / 3.6, 1);
-      sound.update(speedRatio, throttle, isDrifting, boosting, s.audioVolume);
+      sound.update(
+        (st.rpm - spec.idleRpm) / Math.max(spec.redlineRpm - spec.idleRpm, 1),
+        throttle > 0,
+        event.isDrifting,
+        boosting,
+        s.audioVolume
+      );
 
       renderer.render(scene, camera);
 
       hudAcc += dt;
       if (hudAcc > 0.065) {
         hudAcc = 0;
-        const signedSpeedKmh = vForward * 3.6;
         setHud({
-          speedKmh: signedSpeedKmh,
-          gear: computeGear(signedSpeedKmh),
-          slipDeg: Math.round(slipDeg),
-          nitroPct: p.nitro,
-          fuelPct: p.fuel,
-          damagePct: p.damage,
-          distanceKm: p.distanceM / 1000,
-          topSpeedKmh: p.topSpeedKmh,
-          boosting: boosting && Math.abs(signedSpeedKmh) > 5,
-          drifting: isDrifting,
+          speedKmh: st.speedMs * 3.6,
+          gear: st.gear === -1 ? 'R' : st.gear === 0 ? 'N' : String(st.gear),
+          rpm: Math.round(st.rpm),
+          redlineRpm: spec.redlineRpm,
+          surfaceLabel: SURFACE_FRICTION[surface].label,
+          frontLoadPct: Math.round(st.frontLoadRatio * 100),
+          slipDeg: Math.round(st.slipDeg),
+          nitroPct: sim.nitro,
+          fuelPct: sim.fuel,
+          damagePct: sim.damage,
+          distanceKm: sim.distanceM / 1000,
+          topSpeedKmh: sim.topSpeedKmh,
+          boosting: boosting && st.speedMs > 1.5,
+          drifting: event.isDrifting,
         });
 
         const mm = minimapRef.current;
-        const city = cityRef.current;
         if (mm && city && s.showMinimap) {
           const ctx = mm.getContext('2d');
           if (ctx) {
@@ -619,23 +635,18 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
               ctx.fillRect(toX(pRoad) - rw / 2, 0, rw, h);
               ctx.fillRect(0, toY(pRoad) - rw / 2, w, rw);
             }
-
             ctx.fillStyle = '#1e293b';
             for (const b of city.colliders) {
               ctx.fillRect(toX(b.minX), toY(b.minZ), (b.maxX - b.minX) * scale, (b.maxZ - b.minZ) * scale);
             }
-
-            // Traffic dots
             ctx.fillStyle = '#fb923c';
             for (const tc of trafficRef.current?.cars ?? []) {
               if (!tc.group.visible) continue;
               ctx.fillRect(toX(tc.group.position.x) - 1.5, toY(tc.group.position.z) - 1.5, 3, 3);
             }
-
-            // Player chevron
             ctx.save();
-            ctx.translate(toX(p.x), toY(p.z));
-            ctx.rotate(p.headingRad);
+            ctx.translate(toX(st.x), toY(st.z));
+            ctx.rotate(st.headingRad);
             ctx.fillStyle = '#d1fa61';
             ctx.beginPath();
             ctx.moveTo(0, -6);
@@ -649,16 +660,15 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         }
       }
 
-      // Periodically persist distance & best speed to localStorage profile
       saveAcc += dt;
-      if (saveAcc > 4.0 && p.distanceM - p.sessionSavedDistM > 5) {
+      if (saveAcc > 4.0 && sim.distanceM - sim.sessionSavedDistM > 5) {
         saveAcc = 0;
-        const deltaKm = (p.distanceM - p.sessionSavedDistM) / 1000;
-        p.sessionSavedDistM = p.distanceM;
+        const deltaKm = (sim.distanceM - sim.sessionSavedDistM) / 1000;
+        sim.sessionSavedDistM = sim.distanceM;
         onUpdateProfile(prev => ({
           ...prev,
           totalDistanceKm: prev.totalDistanceKm + deltaKm,
-          bestSpeedKmh: Math.max(prev.bestSpeedKmh, p.topSpeedKmh),
+          bestSpeedKmh: Math.max(prev.bestSpeedKmh, sim.topSpeedKmh),
           xp: prev.xp + Math.round(deltaKm * 25),
           credits: prev.credits + Math.round(deltaKm * 40),
         }));
@@ -675,15 +685,14 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       effects.dispose();
       controls.dispose();
       draco.dispose();
+      pmrem.dispose();
+      envTex.dispose();
       renderer.dispose();
-      if (container.contains(renderer.domElement)) {
-        container.removeChild(renderer.domElement);
-      }
+      if (container.contains(renderer.domElement)) container.removeChild(renderer.domElement);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 2. Rebuild City & Traffic on city change
   useEffect(() => {
     const scene = sceneRef.current;
     if (!scene) return;
@@ -698,19 +707,13 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     scene.add(traffic.group);
     trafficRef.current = traffic;
 
-    physRef.current.x = 0;
-    physRef.current.z = 22;
-    physRef.current.vx = 0;
-    physRef.current.vz = 0;
-    physRef.current.headingRad = 0;
-
+    simRef.current.state = createInitialPhysicsState(0, 22, 0);
     const cfg = SKY_COLORS[settings.timeOfDay];
     built.windowMaterials.forEach(m => (m.emissiveIntensity = cfg.winI));
     built.lampBulbs.forEach(m => (m.emissiveIntensity = cfg.lampI));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeCityId]);
 
-  // 3. Apply Time of Day & Weather Fog
   useEffect(() => {
     const scene = sceneRef.current;
     const fog = fogRef.current;
@@ -737,7 +740,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     }
   }, [settings.timeOfDay, settings.weather]);
 
-  // 4. Load & swap actual distinct GLB vehicle models
   useEffect(() => {
     const tilt = carTiltRef.current;
     const loader = gltfLoaderRef.current;
@@ -773,9 +775,10 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           const bodyMat = new THREE.MeshPhysicalMaterial({
             color: new THREE.Color(selectedColor),
             metalness: 0.72,
-            roughness: 0.18,
+            roughness: 0.16,
             clearcoat: 1.0,
-            clearcoatRoughness: 0.06,
+            clearcoatRoughness: 0.05,
+            envMapIntensity: 1.35,
           });
           paintMaterials.push(bodyMat);
           const body = root.getObjectByName('body') as THREE.Mesh | undefined;
@@ -785,10 +788,11 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             glass.material = new THREE.MeshPhysicalMaterial({
               color: 0x0f172a,
               metalness: 0.2,
-              roughness: 0.08,
+              roughness: 0.06,
               transmission: 0.55,
               transparent: true,
               opacity: 0.86,
+              envMapIntensity: 1.6,
             });
           }
           ['wheel_fl', 'wheel_fr', 'wheel_rl', 'wheel_rr'].forEach(n => {
@@ -858,33 +862,29 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
 
   useEffect(() => {
     if (viewMode === 'garage' && cameraRef.current) {
-      cameraRef.current.position.set(physRef.current.x + 6.2, 2.8, physRef.current.z + 6.4);
+      cameraRef.current.position.set(simRef.current.state.x + 6.2, 2.8, simRef.current.state.z + 6.4);
     }
   }, [viewMode]);
 
   const refuelAndRepair = () => {
-    physRef.current.fuel = 100;
-    physRef.current.damage = 0;
-    physRef.current.nitro = 100;
+    simRef.current.fuel = 100;
+    simRef.current.damage = 0;
+    simRef.current.nitro = 100;
     setToast('Vehicle refueled & repaired');
     window.setTimeout(() => setToast(null), 2000);
   };
 
   const resetPosition = () => {
-    physRef.current.x = 0;
-    physRef.current.z = 22;
-    physRef.current.vx = 0;
-    physRef.current.vz = 0;
-    physRef.current.headingRad = 0;
+    simRef.current.state = createInitialPhysicsState(0, 22, 0);
     refuelAndRepair();
   };
 
-  const setTouch = (key: keyof typeof physRef.current.touch, val: boolean) => {
-    physRef.current.touch[key] = val;
+  const setTouch = (key: keyof typeof simRef.current.touch, val: boolean) => {
+    simRef.current.touch[key] = val;
   };
 
   const absSpeed = Math.round(Math.abs(hud.speedKmh));
-  const rpmPct = Math.min(100, (absSpeed / selectedBrand.maxSpeedKmh) * 100);
+  const rpmPct = Math.min(100, (hud.rpm / Math.max(hud.redlineRpm, 1)) * 100);
 
   return (
     <div className="city3d-root">
@@ -903,12 +903,11 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         </div>
       )}
 
-      {/* Minimal Top-Right Controls */}
       <div className="city3d-controls">
         <button type="button" className="vehicle-pill-btn" onClick={onOpenSettings}>
           <SlidersHorizontal size={13} />
           <span>{selectedBrand.brand} {selectedBrand.model}</span>
-          <small>{settings.weather.toUpperCase()} · {settings.cameraView.toUpperCase()}</small>
+          <small>{hud.surfaceLabel}</small>
         </button>
         {(hud.fuelPct < 40 || hud.damagePct > 25) && (
           <button type="button" className="icon-square-btn warn" onClick={refuelAndRepair} title="Refuel & Repair">
@@ -923,7 +922,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         </button>
       </div>
 
-      {/* Pause Overlay */}
       {paused && (
         <div className="pause-overlay">
           <div className="pause-card">
@@ -944,7 +942,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         </div>
       )}
 
-      {/* Bottom-Left Minimap + Hints */}
       {settings.showMinimap && (
         <div className="minimap-wrap">
           <canvas ref={minimapRef} width={128} height={128} className="minimap-canvas" />
@@ -953,12 +950,10 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             <span><kbd>C</kbd> Cam</span>
             <span><kbd>H</kbd> Horn</span>
             <span><kbd>L</kbd> Lights</span>
-            <span><kbd>P</kbd> Pause</span>
           </div>
         </div>
       )}
 
-      {/* Bottom-Right Speedometer + Nitro + Fuel + Damage */}
       {settings.showSpeedometer && (
         <div className="speedo-panel">
           <div className="speedo-badges">
@@ -966,7 +961,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
               <span className="hud-badge boost"><Flame size={11} /> NITRO</span>
             )}
             {hud.drifting && <span className="hud-badge drift">DRIFT {hud.slipDeg}°</span>}
-            <span className="hud-top">MAX {Math.round(hud.topSpeedKmh)} · {hud.distanceKm.toFixed(2)} km</span>
+            <span className="hud-top">{hud.rpm} RPM · F{hud.frontLoadPct}/R{100 - hud.frontLoadPct}</span>
           </div>
           <div className="speedo-main">
             <span className="speed-num">{absSpeed}</span>
@@ -976,7 +971,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             </div>
           </div>
           <div className="rpm-bar">
-            <div className={`rpm-fill ${hud.boosting ? 'boost' : ''}`} style={{ width: `${rpmPct}%` }} />
+            <div className={`rpm-fill ${rpmPct > 86 || hud.boosting ? 'boost' : ''}`} style={{ width: `${rpmPct}%` }} />
           </div>
           <div className="nitro-row">
             <span>NITRO</span>
@@ -1002,7 +997,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         </div>
       )}
 
-      {/* Mobile Touch Controls */}
       {viewMode === 'map' && (
         <div className="touch-pad" aria-label="Touch driving controls">
           <div className="touch-steer">

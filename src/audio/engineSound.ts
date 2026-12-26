@@ -111,6 +111,14 @@ export class EngineSound {
     this.nitroGain?.gain.setTargetAtTime(boosting ? 0.22 : 0, t, 0.06);
   }
 
+  public triggerShift(): void {
+    if (!this.ctx || !this.enabled || !this.engineGain) return;
+    const t = this.ctx.currentTime;
+    // Brief authentic torque-cut dip during transmission shift
+    this.engineGain.gain.setValueAtTime(0.05, t);
+    this.engineGain.gain.linearRampToValueAtTime(0.26, t + 0.11);
+  }
+
   public horn(): void {
     if (!this.ctx || !this.enabled || !this.masterGain) return;
     const t = this.ctx.currentTime;

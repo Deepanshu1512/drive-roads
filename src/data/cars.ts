@@ -1,9 +1,10 @@
-export type CarModelKey = 'ferrari' | 'concept' | 'toycar';
+export type CarModelKey = 'ferrari' | 'concept' | 'toycar' | 'truck' | 'buggy';
 
 export interface CarBrandSpec {
   id: CarModelKey;
   brand: string;
   model: string;
+  vehicleType: 'Supercar' | 'Concept' | 'Classic' | 'Truck' | 'Off-Road';
   modelUrl: string;
   year: number;
   country: string;
@@ -11,19 +12,21 @@ export interface CarBrandSpec {
   zeroToHundred: string;
   topSpeed: string;
   drivetrain: string;
+  massKg: number;
   maxSpeedKmh: number;
   accel: number;
+  brakePower: number;
   handling: number;
+  /** Base lateral tire grip coefficient */
+  grip: number;
+  /** Suspension bounce multiplier for physics feel */
+  suspensionBounce: number;
   defaultColor: string;
   swatches: { name: string; hex: string }[];
   accentColor: string;
-  /** Target real-world visual length in Three.js scene units */
   targetLength: number;
-  /** Y-axis rotation offset (radians) so the car nose faces -Z (North / up on screen) */
   yawOffset: number;
-  /** Whether the GLB uses Draco compression */
   draco?: boolean;
-  /** Whether exterior paint color swatches can tint this model cleanly */
   paintable: boolean;
 }
 
@@ -47,13 +50,14 @@ export const CITY_PRESETS: CityPreset[] = [
 ];
 
 /**
- * Only genuinely distinct real 3D GLB models are listed here — no reused clones.
+ * 5 genuinely distinct real 3D GLB vehicle types (zero reused clones).
  */
 export const CAR_BRANDS: CarBrandSpec[] = [
   {
     id: 'ferrari',
     brand: 'Ferrari',
     model: '458 Italia',
+    vehicleType: 'Supercar',
     modelUrl: '/models/ferrari.glb',
     year: 2024,
     country: 'Italy',
@@ -61,9 +65,13 @@ export const CAR_BRANDS: CarBrandSpec[] = [
     zeroToHundred: '3.0 s',
     topSpeed: '325 km/h',
     drivetrain: 'RWD',
+    massKg: 1485,
     maxSpeedKmh: 325,
-    accel: 105,
-    handling: 1.18,
+    accel: 108,
+    brakePower: 1.9,
+    handling: 1.2,
+    grip: 7.4,
+    suspensionBounce: 0.9,
     defaultColor: '#d91f18',
     swatches: [
       { name: 'Rosso Corsa', hex: '#d91f18' },
@@ -81,6 +89,7 @@ export const CAR_BRANDS: CarBrandSpec[] = [
     id: 'concept',
     brand: 'Khronos',
     model: 'Concept GT',
+    vehicleType: 'Concept',
     modelUrl: '/models/concept.glb',
     year: 2025,
     country: 'Concept',
@@ -88,9 +97,13 @@ export const CAR_BRANDS: CarBrandSpec[] = [
     zeroToHundred: '2.7 s',
     topSpeed: '338 km/h',
     drivetrain: 'AWD',
+    massKg: 1420,
     maxSpeedKmh: 338,
-    accel: 118,
-    handling: 1.24,
+    accel: 120,
+    brakePower: 2.05,
+    handling: 1.26,
+    grip: 8.2,
+    suspensionBounce: 0.75,
     defaultColor: '#b91c34',
     swatches: [
       { name: 'Carmine Red', hex: '#b91c34' },
@@ -105,9 +118,68 @@ export const CAR_BRANDS: CarBrandSpec[] = [
     paintable: true,
   },
   {
+    id: 'buggy',
+    brand: 'Khronos',
+    model: 'Desert Buggy',
+    vehicleType: 'Off-Road',
+    modelUrl: '/models/buggy.glb',
+    year: 2023,
+    country: 'Baja',
+    horsepower: 340,
+    zeroToHundred: '4.1 s',
+    topSpeed: '220 km/h',
+    drivetrain: '4WD',
+    massKg: 1180,
+    maxSpeedKmh: 220,
+    accel: 96,
+    brakePower: 1.55,
+    handling: 1.38,
+    grip: 5.4,
+    suspensionBounce: 1.75,
+    defaultColor: '#f59e0b',
+    swatches: [
+      { name: 'Factory Spec', hex: '#f59e0b' },
+    ],
+    accentColor: '#f59e0b',
+    targetLength: 4.2,
+    yawOffset: -Math.PI / 2,
+    draco: false,
+    paintable: false,
+  },
+  {
+    id: 'truck',
+    brand: 'Cesium',
+    model: 'Delivery Truck',
+    vehicleType: 'Truck',
+    modelUrl: '/models/truck.glb',
+    year: 1995,
+    country: 'USA',
+    horsepower: 280,
+    zeroToHundred: '9.4 s',
+    topSpeed: '148 km/h',
+    drivetrain: 'RWD',
+    massKg: 4200,
+    maxSpeedKmh: 148,
+    accel: 46,
+    brakePower: 1.15,
+    handling: 0.78,
+    grip: 4.8,
+    suspensionBounce: 1.45,
+    defaultColor: '#e2e8f0',
+    swatches: [
+      { name: 'Factory Livery', hex: '#e2e8f0' },
+    ],
+    accentColor: '#60a5fa',
+    targetLength: 6.2,
+    yawOffset: Math.PI / 2,
+    draco: false,
+    paintable: false,
+  },
+  {
     id: 'toycar',
     brand: 'Khronos',
     model: 'Classic Roadster',
+    vehicleType: 'Classic',
     modelUrl: '/models/toycar.glb',
     year: 1968,
     country: 'Classic',
@@ -115,9 +187,13 @@ export const CAR_BRANDS: CarBrandSpec[] = [
     zeroToHundred: '6.2 s',
     topSpeed: '210 km/h',
     drivetrain: 'RWD',
+    massKg: 980,
     maxSpeedKmh: 210,
-    accel: 72,
-    handling: 1.32,
+    accel: 76,
+    brakePower: 1.4,
+    handling: 1.34,
+    grip: 5.9,
+    suspensionBounce: 1.2,
     defaultColor: '#2563eb',
     swatches: [
       { name: 'Factory Finish', hex: '#2563eb' },

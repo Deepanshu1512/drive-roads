@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import { CAR_BRANDS, CITY_PRESETS, type CarBrandSpec } from './data/cars';
+import { DEFAULT_SETTINGS, type GameSettings } from './types/settings';
 import { HeaderOverlay, type ViewMode } from './components/HeaderOverlay';
 import { DrivingGame, type MapStyle } from './components/DrivingGame';
 import { CityDrive3D } from './components/CityDrive3D';
-import { BrandDock } from './components/BrandDock';
+import { SettingsDrawer } from './components/SettingsDrawer';
 import './App.css';
 
 const App: React.FC = () => {
@@ -12,15 +13,25 @@ const App: React.FC = () => {
   const [viewMode, setViewMode] = useState<ViewMode>('map');
   const [mapStyle, setMapStyle] = useState<MapStyle>('osm');
   const [activeCityId, setActiveCityId] = useState<string>(CITY_PRESETS[0].id);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settings, setSettings] = useState<GameSettings>(DEFAULT_SETTINGS);
 
   const handleSelectBrand = (brand: CarBrandSpec) => {
     setSelectedBrand(brand);
     setSelectedColor(brand.defaultColor);
   };
 
+  const handleUpdateSettings = (patch: Partial<GameSettings>) => {
+    setSettings(prev => ({ ...prev, ...patch }));
+  };
+
   return (
     <div className="app-root">
-      <HeaderOverlay viewMode={viewMode} onChangeViewMode={setViewMode} />
+      <HeaderOverlay
+        viewMode={viewMode}
+        onChangeViewMode={setViewMode}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
       <main className="map-area">
         {viewMode === 'explore' ? (
           <DrivingGame
@@ -36,19 +47,25 @@ const App: React.FC = () => {
             selectedColor={selectedColor}
             viewMode={viewMode}
             activeCityId={activeCityId}
-            onSelectCity={setActiveCityId}
-          />
-        )}
-        {viewMode !== 'explore' && (
-          <BrandDock
-            brands={CAR_BRANDS}
-            selectedId={selectedBrand.id}
-            selectedColor={selectedColor}
-            onSelectBrand={handleSelectBrand}
-            onSelectColor={setSelectedColor}
+            settings={settings}
+            onOpenSettings={() => setSettingsOpen(true)}
           />
         )}
       </main>
+      <SettingsDrawer
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        brands={CAR_BRANDS}
+        selectedBrand={selectedBrand}
+        selectedColor={selectedColor}
+        onSelectBrand={handleSelectBrand}
+        onSelectColor={setSelectedColor}
+        activeCityId={activeCityId}
+        onSelectCity={setActiveCityId}
+        settings={settings}
+        onUpdateSettings={handleUpdateSettings}
+        onResetDefaults={() => setSettings(DEFAULT_SETTINGS)}
+      />
     </div>
   );
 };

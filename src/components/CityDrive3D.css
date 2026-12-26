@@ -26,42 +26,56 @@
   top: 16px;
   right: 20px;
   z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
-.tod-switch {
-  display: flex;
+.vehicle-pill-btn {
+  height: 36px;
+  padding: 0 12px;
+  background: rgba(12, 16, 20, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(10px);
+  color: #f3f5f4;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.vehicle-pill-btn small {
+  padding: 2px 5px;
+  background: rgba(209, 250, 97, 0.18);
+  color: #d1fa61;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.56rem;
+  letter-spacing: 0.08em;
+}
+
+.vehicle-pill-btn:hover {
+  border-color: #d1fa61;
+}
+
+.icon-square-btn {
+  width: 36px;
   height: 36px;
   background: rgba(12, 16, 20, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.16);
   backdrop-filter: blur(10px);
-}
-
-.tod-switch button {
-  padding: 0 11px;
-  border: none;
-  background: transparent;
-  color: #c2cbc4;
-  font-family: 'DM Mono', monospace;
-  font-size: 0.62rem;
-  letter-spacing: 0.06em;
-  cursor: pointer;
+  color: #cbd5e1;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  cursor: pointer;
 }
 
-.tod-switch button + button {
-  border-left: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-.tod-switch button:hover {
-  color: #ffffff;
-}
-
-.tod-switch button.active {
+.icon-square-btn:hover {
   background: #d1fa61;
   color: #10140d;
-  font-weight: 600;
 }
 
 .minimap-wrap {
@@ -85,6 +99,29 @@
   padding: 5px 8px;
   background: rgba(12, 16, 20, 0.76);
   border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.nitro-row {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.54rem;
+  color: #9aa79e;
+}
+
+.nitro-bar {
+  flex: 1;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.nitro-fill {
+  height: 100%;
+  background: #38bdf8;
+  transition: width 0.08s linear;
 }
 
 @media (max-width: 960px) {

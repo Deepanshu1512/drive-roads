@@ -3,21 +3,21 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Flame, Moon, RotateCcw, Sun, Sunrise } from 'lucide-react';
-import { CITY_PRESETS, type CarBrandSpec } from '../data/cars';
+import { Flame, RotateCcw, SlidersHorizontal } from 'lucide-react';
+import type { CarBrandSpec } from '../data/cars';
+import type { GameSettings, TimeOfDay } from '../types/settings';
 import { buildCity3D, type City3DResult } from '../three/buildCity3D';
 import { createCarEffects, type CarEffectsSystem } from '../three/carEffects3D';
 import type { ViewMode } from './HeaderOverlay';
 import './CityDrive3D.css';
-
-export type TimeOfDay = 'day' | 'sunset' | 'night';
 
 interface CityDrive3DProps {
   selectedBrand: CarBrandSpec;
   selectedColor: string;
   viewMode: ViewMode;
   activeCityId: string;
-  onSelectCity: (cityId: string) => void;
+  settings: GameSettings;
+  onOpenSettings: () => void;
 }
 
 interface LoadedCarAsset {
@@ -29,7 +29,8 @@ interface LoadedCarAsset {
 interface HudState {
   speedKmh: number;
   gear: string;
-  headingDeg: number;
+  slipDeg: number;
+  nitroPct: number;
   distanceKm: number;
   topSpeedKmh: number;
   boosting: boolean;
@@ -71,10 +72,19 @@ function normalizeModel(root: THREE.Object3D, spec: CarBrandSpec): THREE.Group {
   return wrapper;
 }
 
-const SKY_COLORS: Record<TimeOfDay, { bg: number; fog: number; sun: number; sunI: number; hemiI: number; winI: number; lampI: number; exposure: number }> = {
+const SKY_COLORS: Record<
+  TimeOfDay,
+  { bg: number; fog: number; sun: number; sunI: number; hemiI: number; winI: number; lampI: number; exposure: number }
+> = {
   day: { bg: 0x8fd0ee, fog: 0xaadbf0, sun: 0xfff5dc, sunI: 1.85, hemiI: 1.05, winI: 0.14, lampI: 0.35, exposure: 1.1 },
   sunset: { bg: 0xe68b5a, fog: 0xea9d73, sun: 0xffa65e, sunI: 1.75, hemiI: 0.72, winI: 0.95, lampI: 1.65, exposure: 1.15 },
   night: { bg: 0x0c1424, fog: 0x111c33, sun: 0x8aa8e8, sunI: 0.45, hemiI: 0.38, winI: 1.75, lampI: 2.6, exposure: 1.12 },
+};
+
+const MODE_MULT: Record<GameSettings['physicsMode'], { grip: number; accel: number; turn: number }> = {
+  arcade: { grip: 1.15, accel: 1.1, turn: 1.08 },
+  drift: { grip: 0.42, accel: 1.12, turn: 1.24 },
+  realistic: { grip: 0.92, accel: 0.95, turn: 0.96 },
 };
 
 export const CityDrive3D: React.FC<CityDrive3DProps> = ({
@@ -82,7 +92,8 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   selectedColor,
   viewMode,
   activeCityId,
-  onSelectCity,
+  settings,
+  onOpenSettings,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
@@ -103,13 +114,13 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   const assetCacheRef = useRef<Map<string, LoadedCarAsset>>(new Map());
   const gltfLoaderRef = useRef<GLTFLoader | null>(null);
 
-  const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('sunset');
   const [modelLoading, setModelLoading] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
   const [hud, setHud] = useState<HudState>({
     speedKmh: 0,
     gear: 'N',
-    headingDeg: 0,
+    slipDeg: 0,
+    nitroPct: 100,
     distanceKm: 0,
     topSpeedKmh: 0,
     boosting: false,
@@ -120,28 +131,31 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   const physRef = useRef({
     x: 0,
     z: 22,
-    headingRad: 0, // 0 => facing -Z (North straight down main avenue)
-    speedMs: 0,
+    vx: 0, // world X velocity (m/s)
+    vz: 0, // world Z velocity (m/s)
+    headingRad: 0, // 0 => facing -Z (North)
     steerVisual: 0,
+    nitro: 100,
+    shake: 0,
     distanceM: 0,
     topSpeedKmh: 0,
     keys: new Set<string>(),
     touch: { up: false, down: false, left: false, right: false, drift: false, boost: false },
     brand: selectedBrand,
     viewMode,
-    timeOfDay,
+    settings,
   });
 
   physRef.current.brand = selectedBrand;
   physRef.current.viewMode = viewMode;
-  physRef.current.timeOfDay = timeOfDay;
+  physRef.current.settings = settings;
 
-  // 1. Setup Three.js World, Lights, VFX & Loop once
+  // 1. Setup Three.js World, Lights, VFX & Physics Loop
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
-    const cfg = SKY_COLORS[timeOfDay];
+    const cfg = SKY_COLORS[settings.timeOfDay];
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(cfg.bg);
     const fog = new THREE.Fog(cfg.fog, 65, 235);
@@ -187,7 +201,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     scene.add(sun);
     sunRef.current = sun;
 
-    // Car pivot (world position & heading) + tilt group (suspension pitch/roll)
     const carPivot = new THREE.Group();
     carPivot.position.set(physRef.current.x, 0.06, physRef.current.z);
     const carTilt = new THREE.Group();
@@ -196,30 +209,26 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     carPivotRef.current = carPivot;
     carTiltRef.current = carTilt;
 
-    // Real-time Car Effects (nitro flames, headlight beams, drift smoke, tire skid marks)
     const effects = createCarEffects();
     carTilt.add(effects.carAttach);
     scene.add(effects.worldAttach);
     effectsRef.current = effects;
 
-    // GLTF + local Draco loader
     const draco = new DRACOLoader();
     draco.setDecoderPath('/draco/gltf/');
     const loader = new GLTFLoader();
     loader.setDRACOLoader(draco);
     gltfLoaderRef.current = loader;
 
-    // OrbitControls for GARAGE close-up mode
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.07;
     controls.maxPolarAngle = Math.PI / 2 - 0.06;
     controls.minDistance = 4.2;
-    controls.maxDistance = 16;
+    controls.maxDistance = 18;
     controls.enabled = false;
     controlsRef.current = controls;
 
-    // Keyboard controls
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
@@ -244,7 +253,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     };
     window.addEventListener('resize', onResize);
 
-    // 60 FPS Driving Simulation & Chase Camera Loop
     let rafId = 0;
     let last = performance.now();
     let hudAcc = 0;
@@ -255,57 +263,117 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       last = now;
 
       const p = physRef.current;
+      const s = p.settings;
+      const m = MODE_MULT[s.physicsMode];
       const keys = p.keys;
+
       const throttle = keys.has('KeyW') || keys.has('ArrowUp') || p.touch.up;
       const brake = keys.has('KeyS') || keys.has('ArrowDown') || p.touch.down;
       const left = keys.has('KeyA') || keys.has('ArrowLeft') || p.touch.left;
       const right = keys.has('KeyD') || keys.has('ArrowRight') || p.touch.right;
-      const drift = keys.has('Space') || p.touch.drift;
-      const boost = keys.has('ShiftLeft') || keys.has('ShiftRight') || p.touch.boost;
+      const handbrake = keys.has('Space') || p.touch.drift;
+      const wantsBoost = (keys.has('ShiftLeft') || keys.has('ShiftRight') || p.touch.boost) && throttle;
+      const boosting = wantsBoost && p.nitro > 1.5;
 
-      const maxMs = (p.brand.maxSpeedKmh * (boost ? 1.25 : 1.0)) / 3.6;
-      const accelMs = (p.brand.accel / 3.6) * (boost ? 1.7 : 1.0);
-      const isBraking = brake && p.speedMs > 1.5;
+      // Rechargeable Nitro tank
+      if (boosting) {
+        p.nitro = Math.max(0, p.nitro - dt * 28);
+      } else {
+        p.nitro = Math.min(100, p.nitro + dt * 11);
+      }
+
+      // Forward & Right basis vectors for current heading
+      const fwdX = Math.sin(p.headingRad);
+      const fwdZ = -Math.cos(p.headingRad);
+      const rightX = Math.cos(p.headingRad);
+      const rightZ = Math.sin(p.headingRad);
+
+      // Decompose world velocity into car-local forward & lateral components
+      let vForward = p.vx * fwdX + p.vz * fwdZ;
+      let vLateral = p.vx * rightX + p.vz * rightZ;
+      const isBraking = brake && vForward > 1.5;
 
       if (p.viewMode === 'map') {
+        const maxMs = (p.brand.maxSpeedKmh * (boosting ? 1.28 : 1.0)) / 3.6;
+        // Torque-curve acceleration (slightly punchier off the line, tapers near top speed)
+        const speedRatio = Math.min(1, Math.abs(vForward) / Math.max(maxMs, 1));
+        const torqueMult = 1.18 - speedRatio * 0.45;
+        const accelForce = (p.brand.accel / 3.6) * m.accel * torqueMult * (boosting ? 1.75 : 1.0);
+
         if (throttle) {
-          p.speedMs += accelMs * dt;
+          vForward += accelForce * dt;
         } else if (brake) {
-          p.speedMs -= accelMs * (p.speedMs > 1 ? 2.1 : 0.65) * dt;
+          if (vForward > 1) {
+            vForward -= (p.brand.accel / 3.6) * p.brand.brakePower * dt;
+          } else {
+            vForward -= (p.brand.accel / 3.6) * 0.6 * dt;
+          }
         } else {
-          const drag = drift ? 2.8 : 0.9;
-          if (Math.abs(p.speedMs) < drag * 4 * dt) p.speedMs = 0;
-          else p.speedMs -= Math.sign(p.speedMs) * drag * 4.5 * dt;
+          // Aerodynamic + rolling resistance scaled slightly by mass
+          const dragCoeff = 0.65 + (1400 / p.brand.massKg) * 0.25;
+          vForward *= Math.max(0, 1 - dragCoeff * dt);
+          if (Math.abs(vForward) < 0.08) vForward = 0;
         }
 
-        if (drift && p.speedMs > 4) p.speedMs *= 1 - 0.7 * dt;
-        p.speedMs = Math.max(-maxMs * 0.28, Math.min(maxMs, p.speedMs));
+        if (handbrake) {
+          vForward *= Math.max(0, 1 - 1.35 * dt);
+        }
 
+        vForward = Math.max(-maxMs * 0.28, Math.min(maxMs, vForward));
+
+        // Steering
         const steerInput = (left ? -1 : 0) + (right ? 1 : 0);
         p.steerVisual += (steerInput * 0.5 - p.steerVisual) * Math.min(dt * 12, 1);
 
-        if (Math.abs(p.speedMs) > 0.35) {
-          const dir = p.speedMs >= 0 ? 1 : -1;
-          const speedFactor = Math.min(1, Math.abs(p.speedMs) / 11);
-          const turnRate = (drift ? 2.6 : 1.8) * p.brand.handling * speedFactor;
+        if (Math.abs(vForward) > 0.35 || Math.abs(vLateral) > 0.8) {
+          const dir = vForward >= -0.1 ? 1 : -1;
+          const speedFactor = Math.min(1, Math.hypot(vForward, vLateral) / 10);
+          const turnRate =
+            (handbrake ? 2.5 : 1.75) *
+            p.brand.handling *
+            m.turn *
+            s.steerSensitivity *
+            speedFactor;
           p.headingRad += steerInput * turnRate * dir * dt;
         }
 
-        // Heading 0° faces -Z (North down main avenue)
-        const sinH = Math.sin(p.headingRad);
-        const cosH = Math.cos(p.headingRad);
-        const step = p.speedMs * dt;
-        let nextX = p.x + sinH * step;
-        let nextZ = p.z - cosH * step;
+        // Lateral tire grip (REAL drift slip angle!)
+        const effectiveGrip =
+          p.brand.grip *
+          s.tireGrip *
+          m.grip *
+          (handbrake ? 0.18 : 1.0);
+        vLateral *= Math.max(0, 1 - effectiveGrip * dt);
 
-        // Soft AABB building block collision so the car slides cleanly on the road
+        // Recompute world velocity from rotated basis
+        const nFwdX = Math.sin(p.headingRad);
+        const nFwdZ = -Math.cos(p.headingRad);
+        const nRightX = Math.cos(p.headingRad);
+        const nRightZ = Math.sin(p.headingRad);
+        p.vx = nFwdX * vForward + nRightX * vLateral;
+        p.vz = nFwdZ * vForward + nRightZ * vLateral;
+
+        let nextX = p.x + p.vx * dt;
+        let nextZ = p.z + p.vz * dt;
+
+        // Building AABB collision with impact impulse rebound & camera shake
         const city = cityRef.current;
         if (city) {
           const bound = city.worldHalfSize - 2.5;
-          nextX = Math.max(-bound, Math.min(bound, nextX));
-          nextZ = Math.max(-bound, Math.min(bound, nextZ));
+          if (nextX < -bound || nextX > bound) {
+            const impact = Math.abs(p.vx);
+            nextX = Math.max(-bound, Math.min(bound, nextX));
+            p.vx *= -0.35;
+            if (impact > 4 && s.cameraShake) p.shake = Math.min(1, impact / 22);
+          }
+          if (nextZ < -bound || nextZ > bound) {
+            const impact = Math.abs(p.vz);
+            nextZ = Math.max(-bound, Math.min(bound, nextZ));
+            p.vz *= -0.35;
+            if (impact > 4 && s.cameraShake) p.shake = Math.min(1, impact / 22);
+          }
 
-          const carRad = 1.65;
+          const carRad = p.brand.id === 'truck' ? 2.1 : 1.65;
           for (const box of city.colliders) {
             if (
               nextX + carRad > box.minX &&
@@ -318,11 +386,31 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
               const overlapT = nextZ + carRad - box.minZ;
               const overlapB = box.maxZ - (nextZ - carRad);
               const minOverlap = Math.min(overlapL, overlapR, overlapT, overlapB);
-              if (minOverlap === overlapL) nextX = box.minX - carRad;
-              else if (minOverlap === overlapR) nextX = box.maxX + carRad;
-              else if (minOverlap === overlapT) nextZ = box.minZ - carRad;
-              else nextZ = box.maxZ + carRad;
-              p.speedMs *= 0.86;
+              let impact = 0;
+              if (minOverlap === overlapL) {
+                nextX = box.minX - carRad;
+                impact = Math.abs(p.vx);
+                p.vx *= -0.38;
+                p.vz *= 0.85;
+              } else if (minOverlap === overlapR) {
+                nextX = box.maxX + carRad;
+                impact = Math.abs(p.vx);
+                p.vx *= -0.38;
+                p.vz *= 0.85;
+              } else if (minOverlap === overlapT) {
+                nextZ = box.minZ - carRad;
+                impact = Math.abs(p.vz);
+                p.vz *= -0.38;
+                p.vx *= 0.85;
+              } else {
+                nextZ = box.maxZ + carRad;
+                impact = Math.abs(p.vz);
+                p.vz *= -0.38;
+                p.vx *= 0.85;
+              }
+              if (impact > 4 && s.cameraShake) {
+                p.shake = Math.min(1, p.shake + impact / 20);
+              }
             }
           }
         }
@@ -331,44 +419,47 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         p.x = nextX;
         p.z = nextZ;
 
-        const speedKmh = Math.abs(p.speedMs * 3.6);
+        const totalSpeedMs = Math.hypot(p.vx, p.vz);
+        const speedKmh = totalSpeedMs * 3.6;
         if (speedKmh > p.topSpeedKmh) p.topSpeedKmh = speedKmh;
 
         carPivot.position.set(p.x, 0.06, p.z);
         carPivot.rotation.y = -p.headingRad;
 
-        // Dynamic suspension pitch (accel lift / brake dive) & cornering roll
-        const targetPitch = (throttle ? 0.032 : isBraking ? -0.045 : 0) * (boost ? 1.5 : 1);
-        const targetRoll = -p.steerVisual * Math.min(1, Math.abs(p.speedMs) / 20) * 0.085;
+        // Suspension pitch/roll weighted per vehicle type (truck & buggy bounce more!)
+        const bounce = p.brand.suspensionBounce;
+        const targetPitch = (throttle ? 0.032 : isBraking ? -0.048 : 0) * bounce * (boosting ? 1.45 : 1);
+        const targetRoll = (-vLateral * 0.008 - p.steerVisual * 0.05) * bounce;
         carTilt.rotation.x += (targetPitch - carTilt.rotation.x) * Math.min(dt * 10, 1);
         carTilt.rotation.z += (targetRoll - carTilt.rotation.z) * Math.min(dt * 10, 1);
 
-        // Spin real wheels
         const asset = activeAssetRef.current;
         if (asset) {
           for (const w of asset.wheels) {
-            w.rotation.x -= (p.speedMs / 0.34) * dt * 0.9;
+            w.rotation.x -= (vForward / 0.34) * dt * 0.85;
           }
         }
 
-        // Dynamic 3rd-person Chase Camera right behind the car on the road!
-        const camBack = 9.2 + Math.min(2.6, Math.abs(p.speedMs) * 0.04);
+        // Camera follow with configurable distance & wall-impact shake
+        p.shake = Math.max(0, p.shake - dt * 2.8);
+        const shakeAmt = s.cameraShake ? p.shake * 0.45 : 0;
+        const shakeX = (Math.random() - 0.5) * shakeAmt;
+        const shakeY = (Math.random() - 0.5) * shakeAmt;
+
+        const camBack = s.cameraDistance + Math.min(2.5, totalSpeedMs * 0.038);
         const desiredCam = new THREE.Vector3(
-          p.x - sinH * camBack,
-          3.95 + Math.min(0.8, Math.abs(p.speedMs) * 0.015),
-          p.z + cosH * camBack
+          p.x - nFwdX * camBack + shakeX,
+          3.9 + s.cameraDistance * 0.08 + shakeY,
+          p.z - nFwdZ * camBack
         );
         camera.position.lerp(desiredCam, Math.min(dt * 7.5, 1));
-        const lookAhead = new THREE.Vector3(p.x + sinH * 8, 1.35, p.z - cosH * 8);
-        camera.lookAt(lookAhead);
+        camera.lookAt(p.x + nFwdX * 8, 1.35, p.z + nFwdZ * 8);
 
-        // Dynamic speed FOV kick during acceleration / Nitro Boost!
-        const targetFov = 50 + Math.min(16, (Math.abs(p.speedMs * 3.6) / 260) * 12) + (boost && throttle ? 6 : 0);
+        const targetFov = 50 + Math.min(15, (speedKmh / 260) * 12) + (boosting ? 6 : 0);
         camera.fov += (targetFov - camera.fov) * Math.min(dt * 6, 1);
         camera.updateProjectionMatrix();
         controls.enabled = false;
       } else {
-        // Garage mode: smooth close-up 360° orbit inspection
         controls.enabled = true;
         carPivot.rotation.y += dt * 0.28;
         carTilt.rotation.set(0, 0, 0);
@@ -376,41 +467,44 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         controls.update();
       }
 
-      // Update Car VFX (Nitro flames, headlight beams, drift smoke, tire skid marks)
+      const slipDeg =
+        Math.hypot(vForward, vLateral) > 2
+          ? Math.abs((Math.atan2(vLateral, Math.abs(vForward) + 0.1) * 180) / Math.PI)
+          : 0;
+      const isDrifting = (handbrake || slipDeg > 14) && Math.hypot(p.vx, p.vz) > 5;
+
       effects.update({
         dt,
         carPos: carPivot.position,
         headingRad: p.headingRad,
-        speedMs: p.speedMs,
-        boosting: boost && throttle,
+        speedMs: Math.hypot(p.vx, p.vz),
+        boosting,
         braking: isBraking,
-        drifting: drift && Math.abs(p.speedMs) > 5,
-        isNightOrSunset: p.timeOfDay !== 'day',
+        drifting: isDrifting,
+        isNightOrSunset: s.timeOfDay !== 'day',
       });
 
       renderer.render(scene, camera);
 
-      // Update HUD & Minimap ~15 times per second
       hudAcc += dt;
       if (hudAcc > 0.065) {
         hudAcc = 0;
-        const speedKmh = p.speedMs * 3.6;
-        const headingDeg = (((p.headingRad * 180) / Math.PI) % 360 + 360) % 360;
+        const signedSpeedKmh = vForward * 3.6;
         setHud({
-          speedKmh,
-          gear: computeGear(speedKmh),
-          headingDeg,
+          speedKmh: signedSpeedKmh,
+          gear: computeGear(signedSpeedKmh),
+          slipDeg: Math.round(slipDeg),
+          nitroPct: p.nitro,
           distanceKm: p.distanceM / 1000,
           topSpeedKmh: p.topSpeedKmh,
-          boosting: boost && throttle && Math.abs(speedKmh) > 5,
-          drifting: drift && Math.abs(speedKmh) > 15,
+          boosting: boosting && Math.abs(signedSpeedKmh) > 5,
+          drifting: isDrifting,
           braking: isBraking,
         });
 
-        // Draw crisp live minimap
         const mm = minimapRef.current;
         const city = cityRef.current;
-        if (mm && city) {
+        if (mm && city && s.showMinimap) {
           const ctx = mm.getContext('2d');
           if (ctx) {
             const w = mm.width;
@@ -422,7 +516,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             const toX = (wx: number) => w / 2 + wx * scale;
             const toY = (wz: number) => h / 2 + wz * scale;
 
-            // Roads
             ctx.fillStyle = '#334155';
             for (let i = -2; i <= 2; i++) {
               const pRoad = i * city.blockSpacing;
@@ -431,7 +524,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
               ctx.fillRect(0, toY(pRoad) - rw / 2, w, rw);
             }
 
-            // Buildings
             ctx.fillStyle = '#1e293b';
             for (const b of city.colliders) {
               ctx.fillRect(
@@ -442,7 +534,6 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
               );
             }
 
-            // Player car chevron
             ctx.save();
             ctx.translate(toX(p.x), toY(p.z));
             ctx.rotate(p.headingRad);
@@ -477,31 +568,28 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 2. Rebuild colorful 3D City whenever activeCityId changes
+  // 2. Rebuild City on city change
   useEffect(() => {
     const scene = sceneRef.current;
     if (!scene) return;
-    if (cityRef.current) {
-      scene.remove(cityRef.current.group);
-    }
+    if (cityRef.current) scene.remove(cityRef.current.group);
     const built = buildCity3D(activeCityId);
     scene.add(built.group);
     cityRef.current = built;
 
-    // Reset car cleanly onto main boulevard facing north
     physRef.current.x = 0;
     physRef.current.z = 22;
+    physRef.current.vx = 0;
+    physRef.current.vz = 0;
     physRef.current.headingRad = 0;
-    physRef.current.speedMs = 0;
 
-    // Apply current time-of-day window & lamp intensity
-    const cfg = SKY_COLORS[timeOfDay];
+    const cfg = SKY_COLORS[settings.timeOfDay];
     built.windowMaterials.forEach(m => (m.emissiveIntensity = cfg.winI));
     built.lampBulbs.forEach(m => (m.emissiveIntensity = cfg.lampI));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeCityId]);
 
-  // 3. Apply Day / Sunset / Night atmosphere
+  // 3. Apply Time of Day
   useEffect(() => {
     const scene = sceneRef.current;
     const fog = fogRef.current;
@@ -511,7 +599,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     const city = cityRef.current;
     if (!scene || !fog || !sun || !hemi || !renderer) return;
 
-    const cfg = SKY_COLORS[timeOfDay];
+    const cfg = SKY_COLORS[settings.timeOfDay];
     scene.background = new THREE.Color(cfg.bg);
     fog.color.setHex(cfg.fog);
     sun.color.setHex(cfg.sun);
@@ -522,9 +610,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       city.windowMaterials.forEach(m => (m.emissiveIntensity = cfg.winI));
       city.lampBulbs.forEach(m => (m.emissiveIntensity = cfg.lampI));
     }
-  }, [timeOfDay]);
+  }, [settings.timeOfDay]);
 
-  // 4. Load & swap actual distinct GLB car models
+  // 4. Load & swap actual distinct GLB vehicle models
   useEffect(() => {
     const tilt = carTiltRef.current;
     const loader = gltfLoaderRef.current;
@@ -607,6 +695,11 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
               mesh.visible = false;
             }
           });
+        } else if (selectedBrand.id === 'truck') {
+          ['Wheels', 'Wheels.001'].forEach(n => {
+            const w = root.getObjectByName(n);
+            if (w) wheels.push(w);
+          });
         }
 
         root.traverse(obj => {
@@ -646,19 +739,17 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
 
   useEffect(() => {
     if (viewMode === 'garage' && cameraRef.current) {
-      cameraRef.current.position.set(
-        physRef.current.x + 5.6,
-        2.5,
-        physRef.current.z + 5.8
-      );
+      cameraRef.current.position.set(physRef.current.x + 6.2, 2.8, physRef.current.z + 6.4);
     }
   }, [viewMode]);
 
   const resetPosition = () => {
     physRef.current.x = 0;
     physRef.current.z = 22;
+    physRef.current.vx = 0;
+    physRef.current.vz = 0;
     physRef.current.headingRad = 0;
-    physRef.current.speedMs = 0;
+    physRef.current.nitro = 100;
   };
 
   const setTouch = (key: keyof typeof physRef.current.touch, val: boolean) => {
@@ -680,88 +771,72 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       )}
       {modelError && <div className="car-loading-pill error">{modelError}</div>}
 
-      {/* Top-Right Time-of-Day & City Reset */}
+      {/* Minimal Top-Right Active Vehicle Chip + Quick Reset */}
       <div className="city3d-controls">
-        <div className="tod-switch" role="group" aria-label="Lighting mode">
-          <button
-            type="button"
-            className={timeOfDay === 'day' ? 'active' : ''}
-            onClick={() => setTimeOfDay('day')}
-            title="Daylight"
-          >
-            <Sun size={13} /> DAY
-          </button>
-          <button
-            type="button"
-            className={timeOfDay === 'sunset' ? 'active' : ''}
-            onClick={() => setTimeOfDay('sunset')}
-            title="Golden Sunset"
-          >
-            <Sunrise size={13} /> SUNSET
-          </button>
-          <button
-            type="button"
-            className={timeOfDay === 'night' ? 'active' : ''}
-            onClick={() => setTimeOfDay('night')}
-            title="Night City"
-          >
-            <Moon size={13} /> NIGHT
-          </button>
-          <button type="button" onClick={resetPosition} title="Reset car to boulevard">
-            <RotateCcw size={13} />
-          </button>
-        </div>
+        <button
+          type="button"
+          className="vehicle-pill-btn"
+          onClick={onOpenSettings}
+          title="Change vehicle or physics settings"
+        >
+          <SlidersHorizontal size={13} />
+          <span>{selectedBrand.brand} {selectedBrand.model}</span>
+          <small>{settings.physicsMode.toUpperCase()}</small>
+        </button>
+        <button
+          type="button"
+          className="icon-square-btn"
+          onClick={resetPosition}
+          title="Reset car to boulevard"
+        >
+          <RotateCcw size={14} />
+        </button>
       </div>
 
-      {/* Left City Architectural Theme Rail */}
-      <aside className="city-rail" aria-label="City environments">
-        <span className="city-rail-label">3D CITIES</span>
-        {CITY_PRESETS.map(city => (
-          <button
-            key={city.id}
-            type="button"
-            className={`city-btn ${activeCityId === city.id ? 'active' : ''}`}
-            onClick={() => onSelectCity(city.id)}
-          >
-            <strong>{city.country}</strong>
-            <span>{city.name}</span>
-          </button>
-        ))}
-      </aside>
-
-      {/* Bottom-Left Minimap + Controls */}
-      <div className="minimap-wrap">
-        <canvas ref={minimapRef} width={128} height={128} className="minimap-canvas" />
-        <div className="controls-hint city3d-hints">
-          <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Drive</span>
-          <span><kbd>SPACE</kbd> Drift</span>
-          <span><kbd>SHIFT</kbd> Nitro</span>
-        </div>
-      </div>
-
-      {/* Bottom-Right Speedometer */}
-      <div className="speedo-panel">
-        <div className="speedo-badges">
-          {hud.boosting && (
-            <span className="hud-badge boost"><Flame size={11} /> NITRO</span>
-          )}
-          {hud.drifting && <span className="hud-badge drift">DRIFT</span>}
-          <span className="hud-top">MAX {Math.round(hud.topSpeedKmh)} · {hud.distanceKm.toFixed(2)} km</span>
-        </div>
-        <div className="speedo-main">
-          <span className="speed-num">{absSpeed}</span>
-          <div className="speed-unit-col">
-            <span className="gear-box">{hud.gear}</span>
-            <span className="speed-unit">KM/H</span>
+      {/* Bottom-Left Minimap + Hints */}
+      {settings.showMinimap && (
+        <div className="minimap-wrap">
+          <canvas ref={minimapRef} width={128} height={128} className="minimap-canvas" />
+          <div className="controls-hint city3d-hints">
+            <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Drive</span>
+            <span><kbd>SPACE</kbd> Drift</span>
+            <span><kbd>SHIFT</kbd> Nitro</span>
           </div>
         </div>
-        <div className="rpm-bar">
-          <div
-            className={`rpm-fill ${hud.boosting ? 'boost' : ''}`}
-            style={{ width: `${rpmPct}%` }}
-          />
+      )}
+
+      {/* Bottom-Right Speedometer + Nitro Meter */}
+      {settings.showSpeedometer && (
+        <div className="speedo-panel">
+          <div className="speedo-badges">
+            {hud.boosting && (
+              <span className="hud-badge boost"><Flame size={11} /> NITRO</span>
+            )}
+            {hud.drifting && <span className="hud-badge drift">DRIFT {hud.slipDeg}°</span>}
+            <span className="hud-top">MAX {Math.round(hud.topSpeedKmh)} · {hud.distanceKm.toFixed(2)} km</span>
+          </div>
+          <div className="speedo-main">
+            <span className="speed-num">{absSpeed}</span>
+            <div className="speed-unit-col">
+              <span className="gear-box">{hud.gear}</span>
+              <span className="speed-unit">KM/H</span>
+            </div>
+          </div>
+          <div className="rpm-bar">
+            <div
+              className={`rpm-fill ${hud.boosting ? 'boost' : ''}`}
+              style={{ width: `${rpmPct}%` }}
+            />
+          </div>
+          <div className="nitro-row">
+            <span>NITRO</span>
+            <div className="nitro-bar">
+              <div className="nitro-fill" style={{ width: `${hud.nitroPct}%` }} />
+            </div>
+            <span>{Math.round(hud.nitroPct)}%</span>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Mobile Touch Controls */}
       {viewMode === 'map' && (

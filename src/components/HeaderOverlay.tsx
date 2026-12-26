@@ -24,14 +24,6 @@ export const HeaderOverlay: React.FC<HeaderOverlayProps> = ({
     <nav className="header-mode-switch" aria-label="View mode">
       <button
         type="button"
-        className={`header-mode-btn ${viewMode === 'explore' ? 'active' : ''}`}
-        onClick={() => onChangeViewMode('explore')}
-      >
-        <Map size={13} />
-        OSM MAP
-      </button>
-      <button
-        type="button"
         className={`header-mode-btn ${viewMode === 'map' ? 'active' : ''}`}
         onClick={() => onChangeViewMode('map')}
       >
@@ -45,6 +37,14 @@ export const HeaderOverlay: React.FC<HeaderOverlayProps> = ({
       >
         <CarFront size={13} />
         GARAGE
+      </button>
+      <button
+        type="button"
+        className={`header-mode-btn ${viewMode === 'explore' ? 'active' : ''}`}
+        onClick={() => onChangeViewMode('explore')}
+      >
+        <Map size={13} />
+        OSM MAP
       </button>
     </nav>
   </header>

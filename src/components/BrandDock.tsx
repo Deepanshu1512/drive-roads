@@ -33,19 +33,21 @@ export const BrandDock: React.FC<BrandDockProps> = ({
             {active.horsepower} HP · {active.zeroToHundred} · {active.drivetrain} · {active.topSpeed}
           </span>
         </div>
-        <div className="swatch-row" aria-label="Paint colors">
-          {active.swatches.map(sw => (
-            <button
-              key={sw.hex}
-              type="button"
-              className={`swatch-btn ${selectedColor === sw.hex ? 'active' : ''}`}
-              style={{ backgroundColor: sw.hex }}
-              title={sw.name}
-              aria-label={`Paint color ${sw.name}`}
-              onClick={() => onSelectColor(sw.hex)}
-            />
-          ))}
-        </div>
+        {active.paintable && (
+          <div className="swatch-row" aria-label="Paint colors">
+            {active.swatches.map(sw => (
+              <button
+                key={sw.hex}
+                type="button"
+                className={`swatch-btn ${selectedColor === sw.hex ? 'active' : ''}`}
+                style={{ backgroundColor: sw.hex }}
+                title={sw.name}
+                aria-label={`Paint color ${sw.name}`}
+                onClick={() => onSelectColor(sw.hex)}
+              />
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="brand-strip" role="tablist" aria-label="Car brands">

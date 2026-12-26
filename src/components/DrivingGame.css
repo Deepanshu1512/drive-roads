@@ -24,6 +24,11 @@
   pointer-events: none;
 }
 
+.car-gl-layer.hidden {
+  opacity: 0;
+  visibility: hidden;
+}
+
 .car-gl-layer.interactive {
   pointer-events: auto;
   cursor: grab;

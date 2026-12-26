@@ -1,8 +1,8 @@
 import React from 'react';
-import { CarFront, Compass, Map } from 'lucide-react';
+import { CarFront, Compass, Map, Navigation } from 'lucide-react';
 import './HeaderOverlay.css';
 
-export type ViewMode = 'map' | 'garage';
+export type ViewMode = 'explore' | 'map' | 'garage';
 
 interface HeaderOverlayProps {
   viewMode: ViewMode;
@@ -18,16 +18,24 @@ export const HeaderOverlay: React.FC<HeaderOverlayProps> = ({
       <Compass size={22} className="logo-icon" />
       <div className="header-brand-text">
         <span className="wordmark">DRIVES ROAD</span>
-        <span className="wordmark-sub">REAL-WORLD 3D DRIVING</span>
+        <span className="wordmark-sub">OPENSTREETMAP · 3D DRIVING</span>
       </div>
     </div>
     <nav className="header-mode-switch" aria-label="View mode">
       <button
         type="button"
+        className={`header-mode-btn ${viewMode === 'explore' ? 'active' : ''}`}
+        onClick={() => onChangeViewMode('explore')}
+      >
+        <Map size={13} />
+        OSM MAP
+      </button>
+      <button
+        type="button"
         className={`header-mode-btn ${viewMode === 'map' ? 'active' : ''}`}
         onClick={() => onChangeViewMode('map')}
       >
-        <Map size={13} />
+        <Navigation size={13} />
         DRIVE
       </button>
       <button

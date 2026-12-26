@@ -5,7 +5,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Flame, Navigation, Search, RotateCcw } from 'lucide-react';
+import { Flame, MapPin, Navigation, RotateCcw, Search, ZoomIn, ZoomOut } from 'lucide-react';
 import { CITY_PRESETS, type CarBrandSpec, type CityPreset } from '../data/cars';
 import type { ViewMode } from './HeaderOverlay';
 import './DrivingGame.css';
@@ -13,13 +13,13 @@ import './DrivingGame.css';
 export type MapStyle = 'osm' | 'voyager' | 'night';
 
 const TILE_LAYERS: Record<MapStyle, { url: string; attr: string }> = {
-  voyager: {
-    url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
-    attr: '© OpenStreetMap contributors © CARTO',
-  },
   osm: {
     url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
     attr: '© OpenStreetMap contributors',
+  },
+  voyager: {
+    url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+    attr: '© OpenStreetMap contributors © CARTO',
   },
   night: {
     url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
@@ -41,11 +41,18 @@ interface TelemetryState {
   headingDeg: number;
   lat: number;
   lng: number;
+  zoom: number;
   distanceKm: number;
   topSpeedKmh: number;
   boosting: boolean;
   drifting: boolean;
   locationLabel: string;
+}
+
+interface LoadedCarAsset {
+  group: THREE.Group;
+  wheels: THREE.Object3D[];
+  paintMaterials: Array<THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>;
 }
 
 function computeGear(speedKmh: number): string {
@@ -59,6 +66,33 @@ function computeGear(speedKmh: number): string {
   return '6';
 }
 
+function normalizeModel(root: THREE.Object3D, spec: CarBrandSpec): THREE.Group {
+  const wrapper = new THREE.Group();
+  root.rotation.y = spec.yawOffset;
+
+  // Compute unscaled bounds
+  const box = new THREE.Box3().setFromObject(root);
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+
+  const maxHoriz = Math.max(size.x, size.z, 0.001);
+  const scale = spec.targetLength / maxHoriz;
+  root.scale.multiplyScalar(scale);
+
+  // Re-compute after scale to ground cleanly at y = 0 and center x/z = 0
+  const scaledBox = new THREE.Box3().setFromObject(root);
+  const scaledCenter = new THREE.Vector3();
+  scaledBox.getCenter(scaledCenter);
+  root.position.x -= scaledCenter.x;
+  root.position.z -= scaledCenter.z;
+  root.position.y -= scaledBox.min.y;
+
+  wrapper.add(root);
+  return wrapper;
+}
+
 export const DrivingGame: React.FC<DrivingGameProps> = ({
   selectedBrand,
   selectedColor,
@@ -70,19 +104,21 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
   const glElRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
+  const pinRef = useRef<L.CircleMarker | null>(null);
 
-  const carGroupRef = useRef<THREE.Group | null>(null);
-  const bodyMatRef = useRef<THREE.MeshPhysicalMaterial | null>(null);
-  const rimMatRef = useRef<THREE.MeshStandardMaterial | null>(null);
-  const wheelsRef = useRef<THREE.Object3D[]>([]);
+  const carPivotRef = useRef<THREE.Group | null>(null);
+  const activeAssetRef = useRef<LoadedCarAsset | null>(null);
+  const assetCacheRef = useRef<Map<string, LoadedCarAsset>>(new Map());
+  const gltfLoaderRef = useRef<GLTFLoader | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
 
-  const [modelLoaded, setModelLoaded] = useState(false);
+  const [modelLoading, setModelLoading] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
   const [activeCityId, setActiveCityId] = useState<string>(CITY_PRESETS[0].id);
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
+  const [inspectedPoint, setInspectedPoint] = useState<{ lat: number; lng: number } | null>(null);
 
   const [telemetry, setTelemetry] = useState<TelemetryState>({
     speedKmh: 0,
@@ -90,6 +126,7 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
     headingDeg: CITY_PRESETS[0].headingDeg,
     lat: CITY_PRESETS[0].lat,
     lng: CITY_PRESETS[0].lng,
+    zoom: 14,
     distanceKm: 0,
     topSpeedKmh: 0,
     boosting: false,
@@ -97,12 +134,11 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
     locationLabel: `${CITY_PRESETS[0].name}, ${CITY_PRESETS[0].country}`,
   });
 
-  // Live mutable driving state (updated at 60 FPS without re-rendering React every frame)
   const physRef = useRef({
     lat: CITY_PRESETS[0].lat,
     lng: CITY_PRESETS[0].lng,
     headingRad: (CITY_PRESETS[0].headingDeg * Math.PI) / 180,
-    speedMs: 0, // meters/second
+    speedMs: 0,
     steerVisual: 0,
     distanceM: 0,
     topSpeedKmh: 0,
@@ -116,7 +152,7 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
   physRef.current.brand = selectedBrand;
   physRef.current.viewMode = viewMode;
 
-  // 1. Initialize Leaflet OpenStreetMap
+  // 1. Initialize real OpenStreetMap Leaflet map
   useEffect(() => {
     const el = mapElRef.current;
     if (!el || mapRef.current) return;
@@ -124,13 +160,9 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
     const city = CITY_PRESETS[0];
     const map = L.map(el, {
       center: [city.lat, city.lng],
-      zoom: city.zoom,
+      zoom: 14,
       zoomControl: false,
       attributionControl: true,
-      dragging: false,
-      scrollWheelZoom: false,
-      doubleClickZoom: false,
-      keyboard: false,
     });
 
     const layer = TILE_LAYERS[mapStyle];
@@ -139,23 +171,86 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
       maxZoom: 19,
     }).addTo(map);
 
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      if (physRef.current.viewMode !== 'explore') return;
+      const { lat, lng } = e.latlng;
+      physRef.current.lat = lat;
+      physRef.current.lng = lng;
+      setInspectedPoint({ lat, lng });
+
+      if (pinRef.current) {
+        pinRef.current.setLatLng([lat, lng]);
+      } else {
+        pinRef.current = L.circleMarker([lat, lng], {
+          radius: 7,
+          color: '#10140d',
+          weight: 2,
+          fillColor: '#d1fa61',
+          fillOpacity: 1,
+        }).addTo(map);
+      }
+
+      setTelemetry(prev => ({
+        ...prev,
+        lat,
+        lng,
+        zoom: map.getZoom(),
+      }));
+    });
+
+    map.on('moveend zoomend', () => {
+      if (physRef.current.viewMode === 'explore') {
+        const c = map.getCenter();
+        physRef.current.lat = c.lat;
+        physRef.current.lng = c.lng;
+        setTelemetry(prev => ({
+          ...prev,
+          lat: c.lat,
+          lng: c.lng,
+          zoom: map.getZoom(),
+        }));
+      }
+    });
+
     mapRef.current = map;
 
     return () => {
       map.remove();
       mapRef.current = null;
       tileRef.current = null;
+      pinRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Toggle Leaflet interactivity when switching between OSM MAP & DRIVE / GARAGE
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (viewMode === 'explore') {
+      map.dragging.enable();
+      map.scrollWheelZoom.enable();
+      map.doubleClickZoom.enable();
+      map.boxZoom.enable();
+      if (pinRef.current) pinRef.current.setStyle({ opacity: 1, fillOpacity: 1 });
+    } else {
+      map.dragging.disable();
+      map.scrollWheelZoom.disable();
+      map.doubleClickZoom.disable();
+      map.boxZoom.disable();
+      if (pinRef.current) pinRef.current.setStyle({ opacity: 0, fillOpacity: 0 });
+      if (viewMode === 'map') {
+        map.setView([physRef.current.lat, physRef.current.lng], 17, { animate: false });
+      }
+    }
+  }, [viewMode]);
 
   // Swap OpenStreetMap tile style live
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (tileRef.current) {
-      map.removeLayer(tileRef.current);
-    }
+    if (tileRef.current) map.removeLayer(tileRef.current);
     const layer = TILE_LAYERS[mapStyle];
     tileRef.current = L.tileLayer(layer.url, {
       attribution: layer.attr,
@@ -163,7 +258,7 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
     }).addTo(map);
   }, [mapStyle]);
 
-  // 2. Initialize Transparent Three.js Overlay & Load Real Ferrari 458 GLB Model
+  // 2. Initialize Transparent Three.js Overlay (only shown in DRIVE / GARAGE modes)
   useEffect(() => {
     const container = glElRef.current;
     if (!container) return;
@@ -192,7 +287,6 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
     renderer.toneMappingExposure = 1.15;
     container.appendChild(renderer.domElement);
 
-    // Rich automotive studio lighting (crisp reflections on real curved GLB paint!)
     const hemi = new THREE.HemisphereLight(0xf8fbff, 0x3a4a58, 1.35);
     scene.add(hemi);
 
@@ -211,103 +305,24 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
     rimLight.position.set(0, 6, -14);
     scene.add(rimLight);
 
-    // Ground shadow catcher directly over the OpenStreetMap road
     const shadowPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(16, 16),
       new THREE.ShadowMaterial({ opacity: 0.42 })
     );
     shadowPlane.rotation.x = -Math.PI / 2;
-    shadowPlane.position.y = 0;
     shadowPlane.receiveShadow = true;
     scene.add(shadowPlane);
 
-    // Real GLB car pivot group
     const carPivot = new THREE.Group();
     scene.add(carPivot);
-    carGroupRef.current = carPivot;
+    carPivotRef.current = carPivot;
 
-    // Materials applied onto the real Ferrari GLB parts
-    const bodyMat = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(selectedColor),
-      metalness: 0.72,
-      roughness: 0.18,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.06,
-    });
-    bodyMatRef.current = bodyMat;
-
-    const rimMat = new THREE.MeshStandardMaterial({
-      color: 0xe2e8f0,
-      metalness: 0.9,
-      roughness: 0.18,
-    });
-    rimMatRef.current = rimMat;
-
-    const glassMat = new THREE.MeshPhysicalMaterial({
-      color: 0x0f172a,
-      metalness: 0.2,
-      roughness: 0.08,
-      transmission: 0.55,
-      transparent: true,
-      opacity: 0.86,
-    });
-
-    const detailsMat = new THREE.MeshStandardMaterial({
-      color: 0x1e293b,
-      metalness: 0.5,
-      roughness: 0.45,
-    });
-
-    // Load real Ferrari 458 Italia GLB with local Draco decoder
     const dracoLoader = new DRACOLoader();
     dracoLoader.setDecoderPath('/draco/gltf/');
     const loader = new GLTFLoader();
     loader.setDRACOLoader(dracoLoader);
+    gltfLoaderRef.current = loader;
 
-    loader.load(
-      '/models/ferrari.glb',
-      gltf => {
-        const model = gltf.scene;
-        const body = model.getObjectByName('body') as THREE.Mesh | undefined;
-        if (body) body.material = bodyMat;
-
-        const glass = model.getObjectByName('glass') as THREE.Mesh | undefined;
-        if (glass) glass.material = glassMat;
-
-        const rimNames = ['rim_fl', 'rim_fr', 'rim_rr', 'rim_rl', 'trim'];
-        rimNames.forEach(name => {
-          const obj = model.getObjectByName(name) as THREE.Mesh | undefined;
-          if (obj) obj.material = name === 'trim' ? detailsMat : rimMat;
-        });
-
-        const wheelNames = ['wheel_fl', 'wheel_fr', 'wheel_rr', 'wheel_rl'];
-        const foundWheels: THREE.Object3D[] = [];
-        wheelNames.forEach(name => {
-          const w = model.getObjectByName(name);
-          if (w) foundWheels.push(w);
-        });
-        wheelsRef.current = foundWheels;
-
-        model.traverse(node => {
-          if ((node as THREE.Mesh).isMesh) {
-            node.castShadow = true;
-            node.receiveShadow = true;
-          }
-        });
-
-        // Align Ferrari nose facing -Z (north / up on screen at heading 0°)
-        model.scale.setScalar(1.0);
-        carPivot.add(model);
-        setModelLoaded(true);
-      },
-      undefined,
-      err => {
-        console.error('Failed to load car GLB:', err);
-        setModelError('Could not load 3D car model (/models/ferrari.glb).');
-      }
-    );
-
-    // OrbitControls enabled only in GARAGE view
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.07;
@@ -318,17 +333,14 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
     controls.enabled = false;
     controlsRef.current = controls;
 
-    // Keyboard listeners
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-      const code = e.code;
-      if (
-        ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)
-      ) {
+      if (physRef.current.viewMode !== 'map') return;
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
         e.preventDefault();
       }
-      physRef.current.keys.add(code);
+      physRef.current.keys.add(e.code);
     };
     const onKeyUp = (e: KeyboardEvent) => {
       physRef.current.keys.delete(e.code);
@@ -346,7 +358,6 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
     };
     window.addEventListener('resize', onResize);
 
-    // 60 FPS Driving Simulation & Render Loop
     let rafId = 0;
     let last = performance.now();
     let telemetryAcc = 0;
@@ -357,20 +368,21 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
       last = now;
 
       const p = physRef.current;
-      const keys = p.keys;
-      const throttle =
-        keys.has('KeyW') || keys.has('ArrowUp') || p.touch.up;
-      const brake =
-        keys.has('KeyS') || keys.has('ArrowDown') || p.touch.down;
-      const left =
-        keys.has('KeyA') || keys.has('ArrowLeft') || p.touch.left;
-      const right =
-        keys.has('KeyD') || keys.has('ArrowRight') || p.touch.right;
-      const drift = keys.has('Space') || p.touch.drift;
-      const boost =
-        keys.has('ShiftLeft') || keys.has('ShiftRight') || p.touch.boost;
 
-      const maxMs = ((p.brand.maxSpeedKmh * (boost ? 1.24 : 1.0)) / 3.6);
+      if (p.viewMode === 'explore') {
+        renderer.clear();
+        return;
+      }
+
+      const keys = p.keys;
+      const throttle = keys.has('KeyW') || keys.has('ArrowUp') || p.touch.up;
+      const brake = keys.has('KeyS') || keys.has('ArrowDown') || p.touch.down;
+      const left = keys.has('KeyA') || keys.has('ArrowLeft') || p.touch.left;
+      const right = keys.has('KeyD') || keys.has('ArrowRight') || p.touch.right;
+      const drift = keys.has('Space') || p.touch.drift;
+      const boost = keys.has('ShiftLeft') || keys.has('ShiftRight') || p.touch.boost;
+
+      const maxMs = (p.brand.maxSpeedKmh * (boost ? 1.24 : 1.0)) / 3.6;
       const accelMs = (p.brand.accel / 3.6) * (boost ? 1.65 : 1.0);
       const drag = drift ? 2.4 : 0.9;
 
@@ -378,27 +390,15 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
         if (throttle) {
           p.speedMs += accelMs * dt;
         } else if (brake) {
-          if (p.speedMs > 1) {
-            p.speedMs -= accelMs * 1.9 * dt;
-          } else {
-            p.speedMs -= accelMs * 0.65 * dt;
-          }
+          p.speedMs -= accelMs * (p.speedMs > 1 ? 1.9 : 0.65) * dt;
         } else {
-          // Natural rolling friction
-          if (Math.abs(p.speedMs) < drag * dt) {
-            p.speedMs = 0;
-          } else {
-            p.speedMs -= Math.sign(p.speedMs) * drag * 4.5 * dt;
-          }
+          if (Math.abs(p.speedMs) < drag * dt) p.speedMs = 0;
+          else p.speedMs -= Math.sign(p.speedMs) * drag * 4.5 * dt;
         }
 
-        if (drift && p.speedMs > 4) {
-          p.speedMs *= 1 - 0.65 * dt;
-        }
-
+        if (drift && p.speedMs > 4) p.speedMs *= 1 - 0.65 * dt;
         p.speedMs = Math.max(-maxMs * 0.3, Math.min(maxMs, p.speedMs));
 
-        // Steering scales naturally with speed
         const steerInput = (left ? -1 : 0) + (right ? 1 : 0);
         p.steerVisual += (steerInput * 0.45 - p.steerVisual) * Math.min(dt * 12, 1);
 
@@ -409,10 +409,9 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
           p.headingRad += steerInput * turnRate * dir * dt;
         }
 
-        // Move real lat/lng on OpenStreetMap!
         const distStep = p.speedMs * dt;
-        const dx = Math.sin(p.headingRad) * distStep; // East meters
-        const dy = Math.cos(p.headingRad) * distStep; // North meters
+        const dx = Math.sin(p.headingRad) * distStep;
+        const dy = Math.cos(p.headingRad) * distStep;
         p.lat += dy / 111320;
         p.lng += dx / (111320 * Math.max(0.2, Math.cos((p.lat * Math.PI) / 180)));
         p.distanceM += Math.abs(distStep);
@@ -420,54 +419,47 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
         const speedKmh = Math.abs(p.speedMs * 3.6);
         if (speedKmh > p.topSpeedKmh) p.topSpeedKmh = speedKmh;
 
-        // Pan real OpenStreetMap underneath the car
         if (mapRef.current && Math.abs(distStep) > 0.001) {
           mapRef.current.setView([p.lat, p.lng], mapRef.current.getZoom(), { animate: false });
         }
 
-        // Orient real 3D car to match compass heading (0° = North = facing top of screen)
-        if (carGroupRef.current) {
-          carGroupRef.current.rotation.y = -p.headingRad;
-          // Subtle suspension pitch/roll feel
-          carGroupRef.current.rotation.x = (throttle ? -0.02 : brake ? 0.028 : 0) * (boost ? 1.4 : 1);
-          carGroupRef.current.rotation.z = p.steerVisual * Math.min(1, Math.abs(p.speedMs) / 25) * 0.06;
+        carPivot.rotation.y = -p.headingRad;
+        carPivot.rotation.x = (throttle ? -0.02 : brake ? 0.028 : 0) * (boost ? 1.4 : 1);
+        carPivot.rotation.z = p.steerVisual * Math.min(1, Math.abs(p.speedMs) / 25) * 0.06;
+
+        const asset = activeAssetRef.current;
+        if (asset) {
+          for (const w of asset.wheels) {
+            w.rotation.x -= (p.speedMs / 0.34) * dt * 0.85;
+          }
         }
 
-        // Spin real wheels & turn front wheels
-        for (const w of wheelsRef.current) {
-          w.rotation.x -= (p.speedMs / 0.34) * dt * 0.85;
-        }
-
-        // Smooth top-angled chase camera
         camera.position.lerp(new THREE.Vector3(0, 7.6, 10.6), Math.min(dt * 5, 1));
         controls.target.lerp(new THREE.Vector3(0, 0.45, 0), Math.min(dt * 5, 1));
         controls.enabled = false;
       } else {
-        // Garage turntable mode: drag to inspect the real 3D car close up
         controls.enabled = true;
-        if (carGroupRef.current) {
-          carGroupRef.current.rotation.y += dt * 0.35;
-          carGroupRef.current.rotation.x = 0;
-          carGroupRef.current.rotation.z = 0;
-        }
-        controls.target.lerp(new THREE.Vector3(0, 0.65, 0), Math.min(dt * 5, 1));
+        carPivot.rotation.y += dt * 0.35;
+        carPivot.rotation.x = 0;
+        carPivot.rotation.z = 0;
+        controls.target.lerp(new THREE.Vector3(0, 0.7, 0), Math.min(dt * 5, 1));
       }
 
       controls.update();
       renderer.render(scene, camera);
 
-      // Update React HUD ~15 times per second for crisp numbers + great perf
       telemetryAcc += dt;
       if (telemetryAcc > 0.065) {
         telemetryAcc = 0;
         const speedKmh = p.speedMs * 3.6;
-        const headingDeg = ((p.headingRad * 180) / Math.PI % 360 + 360) % 360;
+        const headingDeg = (((p.headingRad * 180) / Math.PI) % 360 + 360) % 360;
         setTelemetry({
           speedKmh,
           gear: computeGear(speedKmh),
           headingDeg,
           lat: p.lat,
           lng: p.lng,
+          zoom: mapRef.current?.getZoom() ?? 17,
           distanceKm: p.distanceM / 1000,
           topSpeedKmh: p.topSpeedKmh,
           boosting: boost && Math.abs(speedKmh) > 5,
@@ -493,17 +485,130 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Update car paint color live on the real GLB mesh
+  // 3. Load & swap the ACTUAL distinct GLB 3D model when selectedBrand changes
   useEffect(() => {
-    if (bodyMatRef.current) {
-      bodyMatRef.current.color.set(selectedColor);
-    }
-  }, [selectedColor]);
+    const pivot = carPivotRef.current;
+    const loader = gltfLoaderRef.current;
+    if (!pivot || !loader) return;
 
-  // Move camera to close-up when switching to GARAGE mode
+    let cancelled = false;
+    setModelError(null);
+
+    const mountAsset = (asset: LoadedCarAsset) => {
+      if (cancelled) return;
+      if (activeAssetRef.current) {
+        pivot.remove(activeAssetRef.current.group);
+      }
+      if (selectedBrand.paintable) {
+        asset.paintMaterials.forEach(m => m.color.set(selectedColor));
+      }
+      pivot.add(asset.group);
+      activeAssetRef.current = asset;
+      setModelLoading(false);
+    };
+
+    const cached = assetCacheRef.current.get(selectedBrand.id);
+    if (cached) {
+      mountAsset(cached);
+      return;
+    }
+
+    setModelLoading(true);
+    loader.load(
+      selectedBrand.modelUrl,
+      gltf => {
+        const root = gltf.scene;
+        const wheels: THREE.Object3D[] = [];
+        const paintMaterials: Array<THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial> = [];
+
+        if (selectedBrand.id === 'ferrari') {
+          const bodyMat = new THREE.MeshPhysicalMaterial({
+            color: new THREE.Color(selectedColor),
+            metalness: 0.72,
+            roughness: 0.18,
+            clearcoat: 1.0,
+            clearcoatRoughness: 0.06,
+          });
+          paintMaterials.push(bodyMat);
+          const body = root.getObjectByName('body') as THREE.Mesh | undefined;
+          if (body) body.material = bodyMat;
+
+          const glass = root.getObjectByName('glass') as THREE.Mesh | undefined;
+          if (glass) {
+            glass.material = new THREE.MeshPhysicalMaterial({
+              color: 0x0f172a,
+              metalness: 0.2,
+              roughness: 0.08,
+              transmission: 0.55,
+              transparent: true,
+              opacity: 0.86,
+            });
+          }
+
+          ['wheel_fl', 'wheel_fr', 'wheel_rl', 'wheel_rr'].forEach(n => {
+            const w = root.getObjectByName(n);
+            if (w) wheels.push(w);
+          });
+        } else if (selectedBrand.id === 'concept') {
+          root.traverse(obj => {
+            const mesh = obj as THREE.Mesh;
+            if (!mesh.isMesh) return;
+            const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+            mats.forEach(m => {
+              if (m && (m.name === 'Paint 1 Carmine' || m.name === 'Paint 2 Carmine')) {
+                const std = m as THREE.MeshStandardMaterial;
+                if (!paintMaterials.includes(std)) paintMaterials.push(std);
+              }
+            });
+          });
+        } else if (selectedBrand.id === 'toycar') {
+          // Hide the cloth display mat underneath Khronos ToyCar.glb
+          root.traverse(obj => {
+            const mesh = obj as THREE.Mesh;
+            if (!mesh.isMesh) return;
+            const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+            if (mats.some(m => m && m.name === 'Fabric')) {
+              mesh.visible = false;
+            }
+          });
+        }
+
+        root.traverse(obj => {
+          if ((obj as THREE.Mesh).isMesh) {
+            obj.castShadow = true;
+            obj.receiveShadow = true;
+          }
+        });
+
+        const normalizedGroup = normalizeModel(root, selectedBrand);
+        const asset: LoadedCarAsset = { group: normalizedGroup, wheels, paintMaterials };
+        assetCacheRef.current.set(selectedBrand.id, asset);
+        mountAsset(asset);
+      },
+      undefined,
+      err => {
+        if (cancelled) return;
+        console.error(`Failed to load ${selectedBrand.modelUrl}:`, err);
+        setModelLoading(false);
+        setModelError(`Failed to load ${selectedBrand.model} (${selectedBrand.modelUrl})`);
+      }
+    );
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedBrand]);
+
+  // Apply live paint color swatch only to paintable exterior materials
+  useEffect(() => {
+    if (!selectedBrand.paintable || !activeAssetRef.current) return;
+    activeAssetRef.current.paintMaterials.forEach(m => m.color.set(selectedColor));
+  }, [selectedColor, selectedBrand.paintable]);
+
   useEffect(() => {
     if (viewMode === 'garage' && cameraRef.current) {
-      cameraRef.current.position.set(4.8, 2.2, 5.2);
+      cameraRef.current.position.set(5.2, 2.3, 5.6);
     }
   }, [viewMode]);
 
@@ -515,7 +620,9 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
     p.headingRad = (city.headingDeg * Math.PI) / 180;
     p.speedMs = 0;
     p.locationLabel = `${city.name}, ${city.country}`;
-    mapRef.current?.setView([city.lat, city.lng], city.zoom, { animate: false });
+    const targetZoom = viewMode === 'explore' ? 14 : city.zoom;
+    mapRef.current?.setView([city.lat, city.lng], targetZoom, { animate: viewMode === 'explore' });
+    setTelemetry(prev => ({ ...prev, lat: city.lat, lng: city.lng, zoom: targetZoom, locationLabel: p.locationLabel }));
   };
 
   const handleSearch = async (e: React.FormEvent) => {
@@ -533,13 +640,17 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
         const hit = data[0];
         const lat = parseFloat(hit.lat);
         const lng = parseFloat(hit.lon);
+        const label = hit.display_name.split(',').slice(0, 2).join(', ');
         const p = physRef.current;
         p.lat = lat;
         p.lng = lng;
         p.speedMs = 0;
-        p.locationLabel = hit.display_name.split(',').slice(0, 2).join(', ');
+        p.locationLabel = label;
         setActiveCityId('');
-        mapRef.current?.setView([lat, lng], 17, { animate: false });
+        setInspectedPoint({ lat, lng });
+        const targetZoom = viewMode === 'explore' ? 14 : 17;
+        mapRef.current?.setView([lat, lng], targetZoom, { animate: false });
+        setTelemetry(prev => ({ ...prev, lat, lng, zoom: targetZoom, locationLabel: label }));
       }
     } catch (err) {
       console.error('Nominatim search failed:', err);
@@ -565,24 +676,26 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
       {/* Real OpenStreetMap Canvas */}
       <div ref={mapElRef} className="osm-layer" />
 
-      {/* Transparent Three.js Canvas with Real GLB Car Model */}
+      {/* Transparent Three.js Canvas with Real Distinct GLB Car Models */}
       <div
         ref={glElRef}
-        className={`car-gl-layer ${viewMode === 'garage' ? 'interactive' : ''}`}
+        className={`car-gl-layer ${viewMode === 'garage' ? 'interactive' : ''} ${viewMode === 'explore' ? 'hidden' : ''}`}
       />
 
-      {!modelLoaded && !modelError && (
-        <div className="car-loading-pill">Loading real 3D car model…</div>
+      {viewMode !== 'explore' && modelLoading && (
+        <div className="car-loading-pill">Loading {selectedBrand.brand} {selectedBrand.model} 3D model…</div>
       )}
-      {modelError && <div className="car-loading-pill error">{modelError}</div>}
+      {viewMode !== 'explore' && modelError && (
+        <div className="car-loading-pill error">{modelError}</div>
+      )}
 
-      {/* Top-Right City Selector + Nominatim Search + Map Style */}
+      {/* Top-Right Search + Tile Style Switcher */}
       <div className="map-topbar">
         <form className="osm-search" onSubmit={handleSearch}>
           <Search size={13} />
           <input
             type="text"
-            placeholder="Search any city or road…"
+            placeholder="Search OpenStreetMap…"
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
             aria-label="Search OpenStreetMap location"
@@ -593,7 +706,7 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
         </form>
 
         <div className="style-toggle" role="group" aria-label="Map tile style">
-          {(['voyager', 'osm', 'night'] as MapStyle[]).map(s => (
+          {(['osm', 'voyager', 'night'] as MapStyle[]).map(s => (
             <button
               key={s}
               type="button"
@@ -603,7 +716,17 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
               {s.toUpperCase()}
             </button>
           ))}
-          <button type="button" onClick={resetCar} title="Reset car to road">
+          {viewMode === 'explore' && (
+            <>
+              <button type="button" onClick={() => mapRef.current?.zoomIn()} title="Zoom in">
+                <ZoomIn size={13} />
+              </button>
+              <button type="button" onClick={() => mapRef.current?.zoomOut()} title="Zoom out">
+                <ZoomOut size={13} />
+              </button>
+            </>
+          )}
+          <button type="button" onClick={resetCar} title="Reset location">
             <RotateCcw size={13} />
           </button>
         </div>
@@ -625,91 +748,109 @@ export const DrivingGame: React.FC<DrivingGameProps> = ({
         ))}
       </aside>
 
-      {/* Bottom-Left GPS Telemetry */}
+      {/* Bottom-Left GPS Telemetry / Inspected Point */}
       <div className="gps-panel">
         <div className="gps-loc">
-          <Navigation
-            size={13}
-            style={{ transform: `rotate(${telemetry.headingDeg}deg)` }}
-            className="compass-arrow"
-          />
+          {viewMode === 'explore' ? (
+            <MapPin size={13} className="compass-arrow" />
+          ) : (
+            <Navigation
+              size={13}
+              style={{ transform: `rotate(${telemetry.headingDeg}deg)` }}
+              className="compass-arrow"
+            />
+          )}
           <span>{telemetry.locationLabel}</span>
         </div>
         <div className="gps-coords">
-          {telemetry.lat.toFixed(5)}°, {telemetry.lng.toFixed(5)}° ·{' '}
-          {Math.round(telemetry.headingDeg)}° · {telemetry.distanceKm.toFixed(2)} km
+          {telemetry.lat.toFixed(5)}°, {telemetry.lng.toFixed(5)}° · Z{telemetry.zoom}
+          {viewMode !== 'explore' && ` · ${Math.round(telemetry.headingDeg)}° · ${telemetry.distanceKm.toFixed(2)} km`}
         </div>
-        <div className="controls-hint">
-          <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Drive</span>
-          <span><kbd>SPACE</kbd> Drift</span>
-          <span><kbd>SHIFT</kbd> Nitro</span>
-        </div>
+        {viewMode === 'explore' ? (
+          <div className="controls-hint">
+            <span>
+              {inspectedPoint
+                ? `Pinned: ${inspectedPoint.lat.toFixed(5)}, ${inspectedPoint.lng.toFixed(5)}`
+                : 'Pan, zoom, or click the map to inspect coordinates · Click DRIVE to launch 3D car'}
+            </span>
+          </div>
+        ) : (
+          <div className="controls-hint">
+            <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Drive</span>
+            <span><kbd>SPACE</kbd> Drift</span>
+            <span><kbd>SHIFT</kbd> Nitro</span>
+          </div>
+        )}
       </div>
 
-      {/* Bottom-Right Motorsport Speedometer */}
-      <div className="speedo-panel">
-        <div className="speedo-badges">
-          {telemetry.boosting && (
-            <span className="hud-badge boost"><Flame size={11} /> NITRO</span>
-          )}
-          {telemetry.drifting && <span className="hud-badge drift">DRIFT</span>}
-          <span className="hud-top">MAX {Math.round(telemetry.topSpeedKmh)}</span>
-        </div>
-        <div className="speedo-main">
-          <span className="speed-num">{absSpeed}</span>
-          <div className="speed-unit-col">
-            <span className="gear-box">{telemetry.gear}</span>
-            <span className="speed-unit">KM/H</span>
+      {/* Bottom-Right Speedometer (only in DRIVE / GARAGE modes) */}
+      {viewMode !== 'explore' && (
+        <div className="speedo-panel">
+          <div className="speedo-badges">
+            {telemetry.boosting && (
+              <span className="hud-badge boost"><Flame size={11} /> NITRO</span>
+            )}
+            {telemetry.drifting && <span className="hud-badge drift">DRIFT</span>}
+            <span className="hud-top">MAX {Math.round(telemetry.topSpeedKmh)}</span>
+          </div>
+          <div className="speedo-main">
+            <span className="speed-num">{absSpeed}</span>
+            <div className="speed-unit-col">
+              <span className="gear-box">{telemetry.gear}</span>
+              <span className="speed-unit">KM/H</span>
+            </div>
+          </div>
+          <div className="rpm-bar">
+            <div
+              className={`rpm-fill ${telemetry.boosting ? 'boost' : ''}`}
+              style={{ width: `${rpmPct}%` }}
+            />
           </div>
         </div>
-        <div className="rpm-bar">
-          <div
-            className={`rpm-fill ${telemetry.boosting ? 'boost' : ''}`}
-            style={{ width: `${rpmPct}%` }}
-          />
-        </div>
-      </div>
+      )}
 
-      {/* Compact Touch Controls for mobile / mouse */}
-      <div className="touch-pad" aria-label="Touch driving controls">
-        <div className="touch-steer">
-          <button
-            type="button"
-            onPointerDown={() => setTouch('left', true)}
-            onPointerUp={() => setTouch('left', false)}
-            onPointerLeave={() => setTouch('left', false)}
-          >◀</button>
-          <button
-            type="button"
-            onPointerDown={() => setTouch('right', true)}
-            onPointerUp={() => setTouch('right', false)}
-            onPointerLeave={() => setTouch('right', false)}
-          >▶</button>
+      {/* Touch Driving Controls (mobile / narrow viewports) */}
+      {viewMode === 'map' && (
+        <div className="touch-pad" aria-label="Touch driving controls">
+          <div className="touch-steer">
+            <button
+              type="button"
+              onPointerDown={() => setTouch('left', true)}
+              onPointerUp={() => setTouch('left', false)}
+              onPointerLeave={() => setTouch('left', false)}
+            >◀</button>
+            <button
+              type="button"
+              onPointerDown={() => setTouch('right', true)}
+              onPointerUp={() => setTouch('right', false)}
+              onPointerLeave={() => setTouch('right', false)}
+            >▶</button>
+          </div>
+          <div className="touch-pedals">
+            <button
+              type="button"
+              className="pedal-boost"
+              onPointerDown={() => setTouch('boost', true)}
+              onPointerUp={() => setTouch('boost', false)}
+              onPointerLeave={() => setTouch('boost', false)}
+            >N</button>
+            <button
+              type="button"
+              className="pedal-brake"
+              onPointerDown={() => setTouch('down', true)}
+              onPointerUp={() => setTouch('down', false)}
+              onPointerLeave={() => setTouch('down', false)}
+            >▼</button>
+            <button
+              type="button"
+              className="pedal-gas"
+              onPointerDown={() => setTouch('up', true)}
+              onPointerUp={() => setTouch('up', false)}
+              onPointerLeave={() => setTouch('up', false)}
+            >▲</button>
+          </div>
         </div>
-        <div className="touch-pedals">
-          <button
-            type="button"
-            className="pedal-boost"
-            onPointerDown={() => setTouch('boost', true)}
-            onPointerUp={() => setTouch('boost', false)}
-            onPointerLeave={() => setTouch('boost', false)}
-          >N</button>
-          <button
-            type="button"
-            className="pedal-brake"
-            onPointerDown={() => setTouch('down', true)}
-            onPointerUp={() => setTouch('down', false)}
-            onPointerLeave={() => setTouch('down', false)}
-          >▼</button>
-          <button
-            type="button"
-            className="pedal-gas"
-            onPointerDown={() => setTouch('up', true)}
-            onPointerUp={() => setTouch('up', false)}
-            onPointerLeave={() => setTouch('up', false)}
-          >▲</button>
-        </div>
-      </div>
+      )}
     </div>
   );
 };

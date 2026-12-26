@@ -8,8 +8,8 @@ import './App.css';
 const App: React.FC = () => {
   const [selectedBrand, setSelectedBrand] = useState<CarBrandSpec>(CAR_BRANDS[0]);
   const [selectedColor, setSelectedColor] = useState<string>(CAR_BRANDS[0].defaultColor);
-  const [viewMode, setViewMode] = useState<ViewMode>('map');
-  const [mapStyle, setMapStyle] = useState<MapStyle>('voyager');
+  const [viewMode, setViewMode] = useState<ViewMode>('explore');
+  const [mapStyle, setMapStyle] = useState<MapStyle>('osm');
 
   const handleSelectBrand = (brand: CarBrandSpec) => {
     setSelectedBrand(brand);
@@ -27,13 +27,15 @@ const App: React.FC = () => {
           mapStyle={mapStyle}
           onChangeMapStyle={setMapStyle}
         />
-        <BrandDock
-          brands={CAR_BRANDS}
-          selectedId={selectedBrand.id}
-          selectedColor={selectedColor}
-          onSelectBrand={handleSelectBrand}
-          onSelectColor={setSelectedColor}
-        />
+        {viewMode !== 'explore' && (
+          <BrandDock
+            brands={CAR_BRANDS}
+            selectedId={selectedBrand.id}
+            selectedColor={selectedColor}
+            onSelectBrand={handleSelectBrand}
+            onSelectColor={setSelectedColor}
+          />
+        )}
       </main>
     </div>
   );

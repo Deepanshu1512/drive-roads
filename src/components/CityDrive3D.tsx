@@ -200,7 +200,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     paused: boolean;
     unlocked: Set<string>;
   }>({
-    state: createInitialPhysicsState(0, 22, 0),
+    state: createInitialPhysicsState(4.2, 22, 0),
     nitro: 100,
     fuel: 100,
     damage: 0,
@@ -707,7 +707,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     scene.add(traffic.group);
     trafficRef.current = traffic;
 
-    simRef.current.state = createInitialPhysicsState(0, 22, 0);
+    simRef.current.state = createInitialPhysicsState(4.2, 22, 0);
     const cfg = SKY_COLORS[settings.timeOfDay];
     built.windowMaterials.forEach(m => (m.emissiveIntensity = cfg.winI));
     built.lampBulbs.forEach(m => (m.emissiveIntensity = cfg.lampI));
@@ -875,7 +875,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   };
 
   const resetPosition = () => {
-    simRef.current.state = createInitialPhysicsState(0, 22, 0);
+    simRef.current.state = createInitialPhysicsState(4.2, 22, 0);
     refuelAndRepair();
   };
 

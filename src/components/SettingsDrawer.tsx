@@ -25,6 +25,7 @@ import {
   type TimeOfDay,
 } from '../types/gameState';
 import type { WeatherMode } from '../three/weather3D';
+import { GRAPHICS_PROFILES, type GraphicsQuality } from '../three/graphicsQuality';
 import './SettingsDrawer.css';
 
 interface SettingsDrawerProps {
@@ -186,7 +187,19 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
           {/* WEATHER & LIGHTING */}
           <section className="settings-section">
             <div className="section-label">
-              <CloudRain size={13} /> WEATHER & LIGHTING
+              <CloudRain size={13} /> GRAPHICS, WEATHER & LIGHTING
+            </div>
+            <div className="segmented-row" style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}>
+              {(['low', 'medium', 'high', 'ultra'] as GraphicsQuality[]).map(q => (
+                <button
+                  key={q}
+                  type="button"
+                  className={settings.graphicsQuality === q ? 'active' : ''}
+                  onClick={() => onUpdateSettings({ graphicsQuality: q })}
+                >
+                  {GRAPHICS_PROFILES[q].label}
+                </button>
+              ))}
             </div>
             <div className="segmented-row">
               {([

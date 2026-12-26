@@ -26,6 +26,9 @@ import { buildRealWorldScene, type BuiltRealWorld, type RouteResult } from '../w
 import { localToLatLng } from '../world/geo';
 import { createCarEffects, type CarEffectsSystem } from '../three/carEffects3D';
 import { createWeatherSystem, type WeatherSystem } from '../three/weather3D';
+import { createSkyAtmosphere, type SkyAtmosphereSystem } from '../three/skyAtmosphere3D';
+import { createContactShadowTexture } from '../three/proceduralTextures';
+import { GRAPHICS_PROFILES } from '../three/graphicsQuality';
 import { EngineSound } from '../audio/engineSound';
 import type { ViewMode } from './HeaderOverlay';
 import './CityDrive3D.css';
@@ -136,6 +139,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   const activeRouteRef = useRef<RouteResult | null>(null);
   const effectsRef = useRef<CarEffectsSystem | null>(null);
   const weatherRef = useRef<WeatherSystem | null>(null);
+  const skyRef = useRef<SkyAtmosphereSystem | null>(null);
   const soundRef = useRef<EngineSound | null>(null);
 
   const carPivotRef = useRef<THREE.Group | null>(null);
@@ -229,26 +233,31 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     if (!container) return;
 
     const cfg = SKY_COLORS[settings.timeOfDay];
+    const gfx = GRAPHICS_PROFILES[settings.graphicsQuality] ?? GRAPHICS_PROFILES.high;
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(cfg.bg);
-    const fog = new THREE.Fog(cfg.fog, cfg.fogNear, cfg.fogFar);
+    const fog = new THREE.Fog(cfg.fog, cfg.fogNear * gfx.fogDensityScale, cfg.fogFar * gfx.fogDensityScale);
     scene.fog = fog;
     sceneRef.current = scene;
     fogRef.current = fog;
+
+    const sky = createSkyAtmosphere();
+    scene.add(sky.mesh);
+    skyRef.current = sky;
 
     const camera = new THREE.PerspectiveCamera(
       50,
       container.clientWidth / Math.max(container.clientHeight, 1),
       0.3,
-      2000
+      gfx.cameraFar
     );
     camera.position.set(0, 6, 16);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, gfx.pixelRatioCap));
     renderer.setSize(container.clientWidth, container.clientHeight);
-    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.enabled = gfx.shadowsEnabled;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = cfg.exposure;
@@ -265,9 +274,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
 
     const sun = new THREE.DirectionalLight(cfg.sun, cfg.sunI);
     sun.position.set(-140, 180, 110);
-    sun.castShadow = true;
-    sun.shadow.mapSize.width = 2048;
-    sun.shadow.mapSize.height = 2048;
+    sun.castShadow = gfx.shadowsEnabled;
+    sun.shadow.mapSize.width = gfx.shadowMapSize;
+    sun.shadow.mapSize.height = gfx.shadowMapSize;
     sun.shadow.camera.near = 20;
     sun.shadow.camera.far = 600;
     sun.shadow.camera.left = -160;
@@ -282,6 +291,21 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     const carPivot = new THREE.Group();
     const carTilt = new THREE.Group();
     carPivot.add(carTilt);
+
+    // Grounded soft ambient-occlusion contact shadow disc beneath vehicle
+    const contactShadowTex = createContactShadowTexture();
+    const contactShadowGeo = new THREE.PlaneGeometry(3.2, 5.6);
+    contactShadowGeo.rotateX(-Math.PI / 2);
+    const contactShadowMat = new THREE.MeshBasicMaterial({
+      map: contactShadowTex,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    const contactShadow = new THREE.Mesh(contactShadowGeo, contactShadowMat);
+    contactShadow.position.y = 0.06;
+    carPivot.add(contactShadow);
+
     scene.add(carPivot);
     carPivotRef.current = carPivot;
     carTiltRef.current = carTilt;
@@ -526,9 +550,10 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         carTilt.rotation.x = sim.slopePitch + st.pitchRad;
         carTilt.rotation.z = sim.slopeRoll + st.rollRad;
 
-        // Keep directional sunlight shadow frustum centered on player
+        // Keep directional sunlight shadow frustum aligned to active time-of-day sun direction
+        const sunDir = sky.getSunDirection(s.timeOfDay);
         sun.target.position.set(st.x, groundY, st.z);
-        sun.position.set(st.x - 140, groundY + 180, st.z + 110);
+        sun.position.set(st.x + sunDir.x * 220, groundY + sunDir.y * 220, st.z + sunDir.z * 220);
 
         const asset = activeAssetRef.current;
         if (asset) {
@@ -594,6 +619,14 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       });
 
       weather.update(dt, carPivot.position, s.weather);
+      const activeGfx = GRAPHICS_PROFILES[s.graphicsQuality] ?? GRAPHICS_PROFILES.high;
+      sky.update({
+        dt,
+        cameraPos: camera.position,
+        timeOfDay: s.timeOfDay,
+        weather: s.weather,
+        cloudsEnabled: activeGfx.cloudsEnabled,
+      });
       sound.update(
         (st.rpm - spec.idleRpm) / Math.max(spec.redlineRpm - spec.idleRpm, 1),
         throttle > 0,
@@ -729,7 +762,11 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       window.removeEventListener('resize', onResize);
       sound.dispose();
       weather.dispose();
+      sky.dispose();
       effects.dispose();
+      contactShadowGeo.dispose();
+      contactShadowMat.dispose();
+      contactShadowTex.dispose();
       controls.dispose();
       draco.dispose();
       pmrem.dispose();
@@ -772,13 +809,18 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           }
         }
 
-        const built = buildRealWorldScene(osm, elevation);
+        const gfx = GRAPHICS_PROFILES[settings.graphicsQuality] ?? GRAPHICS_PROFILES.high;
+        const built = buildRealWorldScene(osm, elevation, {
+          anisotropy: gfx.anisotropy,
+          vegetationScale: gfx.vegetationScale,
+        });
         scene.add(built.group);
         worldRef.current = built;
 
-        // Apply lighting emissive setting
+        // Apply lighting emissive & road wetness settings
         const cfg = SKY_COLORS[settings.timeOfDay];
         built.windowMaterials.forEach(m => (m.emissiveIntensity = cfg.winI));
+        built.setRoadWetness(settings.weather === 'rain' ? 0.92 : settings.weather === 'fog' ? 0.25 : 0);
 
         // Snap car directly onto nearest REAL OSM road aligned to its tangent!
         simRef.current.state = createInitialPhysicsState(
@@ -811,31 +853,46 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [spawnTarget.lat, spawnTarget.lng, spawnTarget.seq, reloadNonce]);
 
-  // 3. Apply Time of Day & Weather Fog
+  // 3. Apply Time of Day, Weather Fog, Wet Roads & Scalable Graphics Quality Profile
   useEffect(() => {
     const scene = sceneRef.current;
     const fog = fogRef.current;
     const sun = sunRef.current;
     const hemi = hemiRef.current;
     const renderer = rendererRef.current;
+    const camera = cameraRef.current;
     const world = worldRef.current;
     const weather = weatherRef.current;
-    if (!scene || !fog || !sun || !hemi || !renderer || !weather) return;
+    if (!scene || !fog || !sun || !hemi || !renderer || !weather || !camera) return;
 
     const cfg = SKY_COLORS[settings.timeOfDay];
+    const gfx = GRAPHICS_PROFILES[settings.graphicsQuality] ?? GRAPHICS_PROFILES.high;
     const fm = weather.fogMultiplier(settings.weather);
+
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, gfx.pixelRatioCap));
+    renderer.shadowMap.enabled = gfx.shadowsEnabled;
+    sun.castShadow = gfx.shadowsEnabled;
+    if (sun.shadow.mapSize.width !== gfx.shadowMapSize) {
+      sun.shadow.mapSize.set(gfx.shadowMapSize, gfx.shadowMapSize);
+      sun.shadow.map?.dispose();
+      sun.shadow.map = null;
+    }
+    camera.far = gfx.cameraFar;
+    camera.updateProjectionMatrix();
+
     scene.background = new THREE.Color(cfg.bg);
     fog.color.setHex(cfg.fog);
-    fog.near = cfg.fogNear * fm;
-    fog.far = cfg.fogFar * fm;
+    fog.near = cfg.fogNear * fm * gfx.fogDensityScale;
+    fog.far = cfg.fogFar * fm * gfx.fogDensityScale;
     sun.color.setHex(cfg.sun);
-    sun.intensity = cfg.sunI * (settings.weather === 'rain' ? 0.65 : 1);
+    sun.intensity = cfg.sunI * (settings.weather === 'rain' ? 0.62 : settings.weather === 'fog' ? 0.72 : 1);
     hemi.intensity = cfg.hemiI;
     renderer.toneMappingExposure = cfg.exposure;
     if (world) {
       world.windowMaterials.forEach(m => (m.emissiveIntensity = cfg.winI));
+      world.setRoadWetness(settings.weather === 'rain' ? 0.92 : settings.weather === 'fog' ? 0.25 : 0);
     }
-  }, [settings.timeOfDay, settings.weather]);
+  }, [settings.timeOfDay, settings.weather, settings.graphicsQuality]);
 
   // 4. Load & swap actual distinct GLB vehicle models
   useEffect(() => {

@@ -1,10 +1,12 @@
 import type { WeatherMode } from '../three/weather3D';
+import type { GraphicsQuality } from '../three/graphicsQuality';
 
 export type PhysicsMode = 'arcade' | 'drift' | 'realistic';
 export type TimeOfDay = 'day' | 'sunset' | 'night';
 export type CameraView = 'chase' | 'hood' | 'roof';
 
 export interface GameSettings {
+  graphicsQuality: GraphicsQuality;
   physicsMode: PhysicsMode;
   tireGrip: number;
   steerSensitivity: number;
@@ -24,6 +26,7 @@ export interface GameSettings {
 }
 
 export const DEFAULT_SETTINGS: GameSettings = {
+  graphicsQuality: 'high',
   physicsMode: 'arcade',
   tireGrip: 1.0,
   steerSensitivity: 1.0,

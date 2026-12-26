@@ -19,6 +19,11 @@ import {
   type RoadGraph,
   type RouteResult,
 } from './roadGraph';
+import {
+  createBuildingFacadeTextures,
+  createRoadPbrTextures,
+  createTerrainPbrTextures,
+} from '../three/proceduralTextures';
 
 export type { BuildingCollisionResult, RoadSample, RouteResult };
 
@@ -41,6 +46,7 @@ export interface BuiltRealWorld {
   roadGraph: RoadGraph;
   findRoute: (startX: number, startZ: number, goalX: number, goalZ: number) => RouteResult;
   pickDestination: (fromX: number, fromZ: number) => { x: number; z: number } | null;
+  setRoadWetness: (wetness: number) => void;
   windowMaterials: THREE.MeshStandardMaterial[];
   spawn: RoadSpawnPoint;
   roadCount: number;
@@ -105,36 +111,6 @@ function buildRoadRibbonGeometry(
   return geo;
 }
 
-function createRoadTexture(isMajor: boolean, surface: string): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d')!;
-
-  if (surface === 'dirt' || surface === 'gravel' || surface === 'unpaved') {
-    ctx.fillStyle = surface === 'gravel' ? '#7b7871' : '#8a6d4b';
-    ctx.fillRect(0, 0, 128, 128);
-  } else {
-    ctx.fillStyle = isMajor ? '#2c323b' : '#3a414b';
-    ctx.fillRect(0, 0, 128, 128);
-    // Subtle outer white edge lines
-    ctx.fillStyle = 'rgba(241, 245, 249, 0.72)';
-    ctx.fillRect(4, 0, 4, 128);
-    ctx.fillRect(120, 0, 4, 128);
-    // Dashed center line on major roads
-    if (isMajor) {
-      ctx.fillStyle = 'rgba(250, 204, 21, 0.85)';
-      ctx.fillRect(61, 16, 6, 56);
-    }
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.ClampToEdgeWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
 function findBestRoadSpawn(
   roads: OsmRoad[],
   origin: LatLng,
@@ -172,26 +148,37 @@ function findBestRoadSpawn(
   return best;
 }
 
+export interface BuildWorldOptions {
+  anisotropy?: number;
+  vegetationScale?: number;
+}
+
 export function buildRealWorldScene(
   osm: OsmWorldData,
-  elevation: ElevationGrid
+  elevation: ElevationGrid,
+  options: BuildWorldOptions = {}
 ): BuiltRealWorld {
+  const anisotropy = options.anisotropy ?? 8;
+  const vegetationScale = options.vegetationScale ?? 1.0;
+
   const group = new THREE.Group();
   const windowMaterials: THREE.MeshStandardMaterial[] = [];
   const geometries: THREE.BufferGeometry[] = [];
   const textures: THREE.Texture[] = [];
+  const extraMaterials: THREE.Material[] = [];
 
   const half = elevation.halfSizeM;
   const res = elevation.resolution;
 
-  // 1. Real 3D Terrain Heightfield Mesh from AWS Terrarium DEM
+  // 1. Real 3D Terrain Heightfield Mesh with slope + elevation PBR blending
   const terrainGeo = new THREE.PlaneGeometry(half * 2, half * 2, res - 1, res - 1);
   terrainGeo.rotateX(-Math.PI / 2);
   const posAttr = terrainGeo.attributes.position as THREE.BufferAttribute;
   const colors = new Float32Array(posAttr.count * 3);
-  const cLow = new THREE.Color(0x528056);
-  const cMid = new THREE.Color(0x6c8c5e);
-  const cHigh = new THREE.Color(0x888475);
+  const cGrass = new THREE.Color(0x4a7046);
+  const cDryGrass = new THREE.Color(0x6e7b52);
+  const cSoil = new THREE.Color(0x7c6a52);
+  const cRock = new THREE.Color(0x696762);
   const tmpColor = new THREE.Color();
 
   for (let i = 0; i < posAttr.count; i++) {
@@ -200,11 +187,23 @@ export function buildRealWorldScene(
     const h = elevation.sample(x, z);
     posAttr.setY(i, h);
 
-    if (h < 18) {
-      tmpColor.copy(cLow).lerp(cMid, Math.max(0, h / 18));
-    } else {
-      tmpColor.copy(cMid).lerp(cHigh, Math.min(1, (h - 18) / 80));
+    // Estimate local slope magnitude to blend rock strata on steep hillsides
+    const eps = 3.0;
+    const dhx = elevation.sample(x + eps, z) - elevation.sample(x - eps, z);
+    const dhz = elevation.sample(x, z + eps) - elevation.sample(x, z - eps);
+    const slope = Math.hypot(dhx, dhz) / (2 * eps);
+
+    // Deterministic organic patch noise so flat terrain never looks uniform
+    const n = 0.5 + 0.5 * Math.sin(x * 0.043 + z * 0.031) * Math.cos(x * 0.019 - z * 0.052);
+    tmpColor.copy(cGrass).lerp(cDryGrass, n * 0.65);
+
+    if (h > 22) {
+      tmpColor.lerp(cSoil, Math.min(1, (h - 22) / 55) * 0.7);
     }
+    if (slope > 0.22) {
+      tmpColor.lerp(cRock, Math.min(1, (slope - 0.22) / 0.48));
+    }
+
     colors[i * 3] = tmpColor.r;
     colors[i * 3 + 1] = tmpColor.g;
     colors[i * 3 + 2] = tmpColor.b;
@@ -213,41 +212,54 @@ export function buildRealWorldScene(
   terrainGeo.computeVertexNormals();
   geometries.push(terrainGeo);
 
-  const terrainMesh = new THREE.Mesh(
-    terrainGeo,
-    new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.94,
-      metalness: 0.02,
-    })
-  );
+  const terrainPbr = createTerrainPbrTextures(anisotropy);
+  textures.push(terrainPbr.bumpMap, terrainPbr.roughnessMap);
+
+  const terrainMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.94,
+    roughnessMap: terrainPbr.roughnessMap,
+    bumpMap: terrainPbr.bumpMap,
+    bumpScale: 0.28,
+    metalness: 0.02,
+  });
+  extraMaterials.push(terrainMat);
+
+  const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
   terrainMesh.receiveShadow = true;
   group.add(terrainMesh);
 
   // Subtle surrounding horizon water plane for coastal locations
-  const seaPlane = new THREE.Mesh(
-    new THREE.PlaneGeometry(3600, 3600),
-    new THREE.MeshStandardMaterial({ color: 0x1e8ca3, roughness: 0.25, metalness: 0.3 })
-  );
+  const seaMat = new THREE.MeshStandardMaterial({
+    color: 0x165e73,
+    roughness: 0.16,
+    metalness: 0.55,
+    envMapIntensity: 1.35,
+  });
+  extraMaterials.push(seaMat);
+  const seaGeo = new THREE.PlaneGeometry(4200, 4200);
+  geometries.push(seaGeo);
+  const seaPlane = new THREE.Mesh(seaGeo, seaMat);
   seaPlane.rotation.x = -Math.PI / 2;
   seaPlane.position.y = Math.min(-0.8, -elevation.baseElevationM - 0.5);
   group.add(seaPlane);
 
-  // 2. Real Water & Park Polygons from OpenStreetMap
+  // 2. Real Water & Park Polygons + Instanced Multi-Species Vegetation
   const waterMat = new THREE.MeshStandardMaterial({
-    color: 0x229db5,
-    roughness: 0.18,
-    metalness: 0.32,
+    color: 0x1b6f86,
+    roughness: 0.14,
+    metalness: 0.45,
+    envMapIntensity: 1.4,
   });
   const parkMat = new THREE.MeshStandardMaterial({
-    color: 0x3b8c52,
-    roughness: 0.92,
+    color: 0x3b6d41,
+    roughness: 0.96,
+    bumpMap: terrainPbr.bumpMap,
+    bumpScale: 0.18,
   });
-  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.95 });
-  const leafMat = new THREE.MeshStandardMaterial({ color: 0x2f7546, roughness: 0.85 });
-  const trunkGeo = new THREE.CylinderGeometry(0.18, 0.26, 2.0, 6);
-  const leafGeo = new THREE.ConeGeometry(1.5, 4.2, 7);
-  geometries.push(trunkGeo, leafGeo);
+  extraMaterials.push(waterMat, parkMat);
+
+  const treeTransforms: Array<{ x: number; y: number; z: number; scale: number; rot: number; kind: number }> = [];
 
   for (const area of osm.areas) {
     const localPts = area.coords.map(c => latLngToLocal(osm.origin, c));
@@ -275,49 +287,145 @@ export function buildRealWorldScene(
     mesh.receiveShadow = true;
     group.add(mesh);
 
-    // Scatter modest trees inside real OSM park/forest polygons
-    if (area.kind === 'park') {
+    // Collect instanced multi-species tree & bush placements inside OSM park/forest polygons
+    if (area.kind === 'park' && vegetationScale > 0) {
       const cx = localPts.reduce((s, p) => s + p.x, 0) / localPts.length;
       const cz = localPts.reduce((s, p) => s + p.z, 0) / localPts.length;
-      const treeCount = Math.min(8, Math.max(2, Math.floor(localPts.length / 2)));
+      const baseCount = Math.min(18, Math.max(3, Math.floor(localPts.length * 0.9)));
+      const treeCount = Math.max(1, Math.round(baseCount * vegetationScale));
       for (let t = 0; t < treeCount; t++) {
-        const ref = localPts[(t * 2) % localPts.length];
-        const tx = cx + (ref.x - cx) * 0.55;
-        const tz = cz + (ref.z - cz) * 0.55;
+        const ref = localPts[(t * 3 + area.id) % localPts.length];
+        const frac = 0.25 + ((t * 37 + area.id) % 55) / 100;
+        const tx = cx + (ref.x - cx) * frac;
+        const tz = cz + (ref.z - cz) * frac;
         const ty = elevation.sample(tx, tz);
-        const trunk = new THREE.Mesh(trunkGeo, trunkMat);
-        trunk.position.set(tx, ty + 1.0, tz);
-        const leaf = new THREE.Mesh(leafGeo, leafMat);
-        leaf.position.set(tx, ty + 3.4, tz);
-        leaf.castShadow = true;
-        group.add(trunk, leaf);
+        const scale = 0.78 + ((t * 19 + area.id) % 45) / 100;
+        const rot = ((t * 73 + area.id) % 360) * (Math.PI / 180);
+        const kind = (t + area.id) % 3; // 0: conifer, 1: broadleaf, 2: bush
+        treeTransforms.push({ x: tx, y: ty, z: tz, scale, rot, kind });
       }
     }
   }
 
-  // 3. Real OpenStreetMap 3D Roads draped over the actual DEM heightfield
-  const majorTex = createRoadTexture(true, 'asphalt');
-  const minorTex = createRoadTexture(false, 'asphalt');
-  const dirtTex = createRoadTexture(false, 'dirt');
-  textures.push(majorTex, minorTex, dirtTex);
+  if (treeTransforms.length > 0) {
+    const trunkGeo = new THREE.CylinderGeometry(0.16, 0.26, 2.2, 6);
+    const coniferGeo = new THREE.ConeGeometry(1.55, 4.6, 8);
+    const broadleafGeo = new THREE.IcosahedronGeometry(1.85, 1);
+    const bushGeo = new THREE.IcosahedronGeometry(1.05, 1);
+    geometries.push(trunkGeo, coniferGeo, broadleafGeo, bushGeo);
+
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4028, roughness: 0.96 });
+    const coniferMat = new THREE.MeshStandardMaterial({ color: 0x264e32, roughness: 0.88 });
+    const broadleafMat = new THREE.MeshStandardMaterial({ color: 0x3b6e3c, roughness: 0.86 });
+    const bushMat = new THREE.MeshStandardMaterial({ color: 0x456e35, roughness: 0.9 });
+    extraMaterials.push(trunkMat, coniferMat, broadleafMat, bushMat);
+
+    const conifers = treeTransforms.filter(t => t.kind === 0);
+    const broadleafs = treeTransforms.filter(t => t.kind === 1);
+    const bushes = treeTransforms.filter(t => t.kind === 2);
+    const trunks = treeTransforms.filter(t => t.kind !== 2);
+
+    const dummy = new THREE.Object3D();
+
+    if (trunks.length > 0) {
+      const im = new THREE.InstancedMesh(trunkGeo, trunkMat, trunks.length);
+      trunks.forEach((t, i) => {
+        dummy.position.set(t.x, t.y + 1.05 * t.scale, t.z);
+        dummy.rotation.set(0, t.rot, 0);
+        dummy.scale.setScalar(t.scale);
+        dummy.updateMatrix();
+        im.setMatrixAt(i, dummy.matrix);
+      });
+      im.instanceMatrix.needsUpdate = true;
+      im.castShadow = true;
+      im.receiveShadow = true;
+      group.add(im);
+    }
+
+    if (conifers.length > 0) {
+      const im = new THREE.InstancedMesh(coniferGeo, coniferMat, conifers.length);
+      conifers.forEach((t, i) => {
+        dummy.position.set(t.x, t.y + 3.65 * t.scale, t.z);
+        dummy.rotation.set(0, t.rot, 0);
+        dummy.scale.setScalar(t.scale);
+        dummy.updateMatrix();
+        im.setMatrixAt(i, dummy.matrix);
+      });
+      im.instanceMatrix.needsUpdate = true;
+      im.castShadow = true;
+      im.receiveShadow = true;
+      group.add(im);
+    }
+
+    if (broadleafs.length > 0) {
+      const im = new THREE.InstancedMesh(broadleafGeo, broadleafMat, broadleafs.length);
+      broadleafs.forEach((t, i) => {
+        dummy.position.set(t.x, t.y + 3.25 * t.scale, t.z);
+        dummy.rotation.set(0, t.rot, 0);
+        dummy.scale.set(t.scale * 1.12, t.scale * 0.92, t.scale * 1.08);
+        dummy.updateMatrix();
+        im.setMatrixAt(i, dummy.matrix);
+      });
+      im.instanceMatrix.needsUpdate = true;
+      im.castShadow = true;
+      im.receiveShadow = true;
+      group.add(im);
+    }
+
+    if (bushes.length > 0) {
+      const im = new THREE.InstancedMesh(bushGeo, bushMat, bushes.length);
+      bushes.forEach((t, i) => {
+        dummy.position.set(t.x, t.y + 0.52 * t.scale, t.z);
+        dummy.rotation.set(0, t.rot, 0);
+        dummy.scale.set(t.scale * 1.25, t.scale * 0.65, t.scale * 1.15);
+        dummy.updateMatrix();
+        im.setMatrixAt(i, dummy.matrix);
+      });
+      im.instanceMatrix.needsUpdate = true;
+      im.receiveShadow = true;
+      group.add(im);
+    }
+  }
+
+  // 3. Real OpenStreetMap 3D Roads with PBR Asphalt/Dirt Maps & Dynamic Wetness
+  const majorPbr = createRoadPbrTextures('major', anisotropy);
+  const minorPbr = createRoadPbrTextures('minor', anisotropy);
+  const dirtPbr = createRoadPbrTextures('dirt', anisotropy);
+  textures.push(
+    majorPbr.map, majorPbr.roughnessMap, majorPbr.bumpMap,
+    minorPbr.map, minorPbr.roughnessMap, minorPbr.bumpMap,
+    dirtPbr.map, dirtPbr.roughnessMap, dirtPbr.bumpMap
+  );
 
   const majorRoadMat = new THREE.MeshStandardMaterial({
-    map: majorTex,
-    roughness: 0.85,
+    map: majorPbr.map,
+    roughnessMap: majorPbr.roughnessMap,
+    bumpMap: majorPbr.bumpMap,
+    bumpScale: 0.08,
+    roughness: 0.84,
+    metalness: 0.08,
     polygonOffset: true,
     polygonOffsetFactor: -2,
     side: THREE.DoubleSide,
   });
   const minorRoadMat = new THREE.MeshStandardMaterial({
-    map: minorTex,
-    roughness: 0.88,
+    map: minorPbr.map,
+    roughnessMap: minorPbr.roughnessMap,
+    bumpMap: minorPbr.bumpMap,
+    bumpScale: 0.06,
+    roughness: 0.86,
+    metalness: 0.05,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     side: THREE.DoubleSide,
   });
   const dirtRoadMat = new THREE.MeshStandardMaterial({
-    map: dirtTex,
-    roughness: 0.95,
+    map: dirtPbr.map,
+    roughnessMap: dirtPbr.roughnessMap,
+    bumpMap: dirtPbr.bumpMap,
+    bumpScale: 0.14,
+    roughness: 0.96,
+    metalness: 0.02,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     side: THREE.DoubleSide,
@@ -367,15 +475,41 @@ export function buildRealWorldScene(
     group.add(mesh);
   }
 
-  // 4. Real Extruded OpenStreetMap Building Footprints
-  const facadePalette = [0xdcd5c9, 0xcabca6, 0xb8a38d, 0x99a9b8, 0xc98b73, 0xa8b5a2];
-  const buildingMats = facadePalette.map(hex => {
+  // 4. Region-Aware Extruded OpenStreetMap Buildings with Window Facades + Roof Caps
+  const isWarmRegion = Math.abs(osm.origin.lat) < 35;
+  const facadePalette = isWarmRegion
+    ? [
+        { base: '#d9cfc0', trim: '#c1b29d' },
+        { base: '#cfb9a2', trim: '#b4997f' },
+        { base: '#c48f78', trim: '#a6725c' },
+        { base: '#b9bec2', trim: '#989fa6' },
+      ]
+    : [
+        { base: '#c5cbd1', trim: '#a2aab3' },
+        { base: '#b8b0a4', trim: '#968e82' },
+        { base: '#8d9fb0', trim: '#6e8091' },
+        { base: '#9e978e', trim: '#7f7870' },
+      ];
+
+  const roofMat = new THREE.MeshStandardMaterial({
+    color: 0x3b4047,
+    roughness: 0.92,
+    metalness: 0.06,
+  });
+  extraMaterials.push(roofMat);
+
+  const buildingMats = facadePalette.map((p, idx) => {
+    const texSet = createBuildingFacadeTextures(p.base, p.trim, 11 + idx * 7, anisotropy);
+    textures.push(texSet.map, texSet.emissiveMap, texSet.bumpMap);
     const mat = new THREE.MeshStandardMaterial({
-      color: hex,
-      emissive: 0xffd27a,
+      map: texSet.map,
+      emissive: 0xffd285,
+      emissiveMap: texSet.emissiveMap,
       emissiveIntensity: 0.08,
-      roughness: 0.72,
-      metalness: 0.12,
+      bumpMap: texSet.bumpMap,
+      bumpScale: 0.08,
+      roughness: 0.7,
+      metalness: 0.16,
     });
     windowMaterials.push(mat);
     return mat;
@@ -411,7 +545,8 @@ export function buildRealWorldScene(
     extrudeGeo.rotateX(-Math.PI / 2);
     geometries.push(extrudeGeo);
 
-    const mesh = new THREE.Mesh(extrudeGeo, buildingMats[b.id % buildingMats.length]);
+    // Two-material assignment: [0] = roof/cap, [1] = textured window facade walls
+    const mesh = new THREE.Mesh(extrudeGeo, [roofMat, buildingMats[b.id % buildingMats.length]]);
     mesh.position.y = minH - 0.5;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
@@ -446,12 +581,20 @@ export function buildRealWorldScene(
   const pickDestination = (fromX: number, fromZ: number) =>
     pickDestinationNode(roadGraph, fromX, fromZ, 120, Math.min(360, osm.radiusM - 30));
 
+  const setRoadWetness = (wetness: number) => {
+    const w = Math.max(0, Math.min(1, wetness));
+    majorRoadMat.roughness = 0.84 - w * 0.6;
+    majorRoadMat.metalness = 0.08 + w * 0.45;
+    minorRoadMat.roughness = 0.86 - w * 0.58;
+    minorRoadMat.metalness = 0.05 + w * 0.4;
+    dirtRoadMat.roughness = 0.96 - w * 0.35;
+  };
+
   const dispose = () => {
     geometries.forEach(g => g.dispose());
     textures.forEach(t => t.dispose());
+    extraMaterials.forEach(m => m.dispose());
     buildingMats.forEach(m => m.dispose());
-    waterMat.dispose();
-    parkMat.dispose();
     majorRoadMat.dispose();
     minorRoadMat.dispose();
     dirtRoadMat.dispose();
@@ -468,6 +611,7 @@ export function buildRealWorldScene(
     roadGraph,
     findRoute,
     pickDestination,
+    setRoadWetness,
     windowMaterials,
     spawn,
     roadCount: osm.roads.length,

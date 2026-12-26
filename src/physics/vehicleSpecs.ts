@@ -1,5 +1,5 @@
 export type Drivetrain = 'RWD' | 'AWD' | '4WD';
-export type SurfaceType = 'asphalt' | 'wet' | 'snow' | 'grass' | 'sand';
+export type SurfaceType = 'asphalt' | 'wet' | 'gravel' | 'sand' | 'grass' | 'mud' | 'snow';
 
 export interface TorquePoint {
   rpm: number;
@@ -40,9 +40,11 @@ export interface VehiclePhysicsSpec {
 export const SURFACE_FRICTION: Record<SurfaceType, { mu: number; rolling: number; label: string }> = {
   asphalt: { mu: 1.0, rolling: 1.0, label: 'DRY ASPHALT' },
   wet: { mu: 0.68, rolling: 1.15, label: 'WET ASPHALT' },
-  snow: { mu: 0.42, rolling: 1.85, label: 'PACKED SNOW' },
+  gravel: { mu: 0.62, rolling: 1.75, label: 'GRAVEL' },
   grass: { mu: 0.58, rolling: 2.3, label: 'PARK / GRASS' },
   sand: { mu: 0.48, rolling: 3.1, label: 'LOOSE SAND' },
+  mud: { mu: 0.45, rolling: 3.4, label: 'MUD' },
+  snow: { mu: 0.42, rolling: 1.85, label: 'PACKED SNOW' },
 };
 
 export const VEHICLE_PHYSICS_SPECS: Record<string, VehiclePhysicsSpec> = {

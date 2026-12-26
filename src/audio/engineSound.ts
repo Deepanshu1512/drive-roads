@@ -7,9 +7,11 @@ export class EngineSound {
   private masterGain: GainNode | null = null;
   private engineOsc: OscillatorNode | null = null;
   private engineSubOsc: OscillatorNode | null = null;
+  private engineFilter: BiquadFilterNode | null = null;
   private engineGain: GainNode | null = null;
   private screechGain: GainNode | null = null;
   private nitroGain: GainNode | null = null;
+  private windGain: GainNode | null = null;
   private enabled = false;
 
   public start(enable: boolean): void {
@@ -38,6 +40,7 @@ export class EngineSound {
       engineFilter.frequency.value = 420;
       this.engineGain.connect(engineFilter);
       engineFilter.connect(this.masterGain);
+      this.engineFilter = engineFilter;
 
       this.engineOsc = this.ctx.createOscillator();
       this.engineOsc.type = 'sawtooth';
@@ -86,6 +89,20 @@ export class EngineSound {
       nitroFilter.connect(this.nitroGain);
       this.nitroGain.connect(this.masterGain);
       nitroSrc.start();
+
+      // Speed-dependent aerodynamic wind & road rush ambience
+      const windSrc = this.ctx.createBufferSource();
+      windSrc.buffer = noiseBuf;
+      windSrc.loop = true;
+      const windFilter = this.ctx.createBiquadFilter();
+      windFilter.type = 'lowpass';
+      windFilter.frequency.value = 520;
+      this.windGain = this.ctx.createGain();
+      this.windGain.gain.value = 0;
+      windSrc.connect(windFilter);
+      windFilter.connect(this.windGain);
+      this.windGain.connect(this.masterGain);
+      windSrc.start();
     }
 
     if (this.ctx.state === 'suspended') {
@@ -96,19 +113,30 @@ export class EngineSound {
     }
   }
 
-  public update(speedRatio: number, throttle: boolean, drifting: boolean, boosting: boolean, volume = 1): void {
+  public update(
+    speedRatio: number,
+    throttle: boolean,
+    drifting: boolean,
+    boosting: boolean,
+    volume = 1,
+    opts?: { speedMs?: number; interiorMuffle?: boolean }
+  ): void {
     if (!this.ctx || !this.enabled || !this.engineOsc || !this.engineSubOsc || !this.engineGain || !this.masterGain) return;
     const t = this.ctx.currentTime;
     const clamped = Math.max(0, Math.min(1.2, speedRatio));
     const baseFreq = 46 + clamped * 145 + (boosting ? 35 : 0);
+    const muffle = opts?.interiorMuffle ? 0.58 : 1.0;
 
     this.masterGain.gain.setTargetAtTime(0.22 * volume, t, 0.08);
     this.engineOsc.frequency.setTargetAtTime(baseFreq, t, 0.07);
     this.engineSubOsc.frequency.setTargetAtTime(baseFreq * 0.5, t, 0.07);
-    this.engineGain.gain.setTargetAtTime(throttle ? 0.28 : 0.11, t, 0.1);
+    this.engineGain.gain.setTargetAtTime((throttle ? 0.28 : 0.11) * (opts?.interiorMuffle ? 0.78 : 1.0), t, 0.1);
+    this.engineFilter?.frequency.setTargetAtTime((380 + clamped * 260) * muffle, t, 0.08);
 
-    this.screechGain?.gain.setTargetAtTime(drifting ? 0.18 : 0, t, 0.05);
+    this.screechGain?.gain.setTargetAtTime((drifting ? 0.18 : 0) * muffle, t, 0.05);
     this.nitroGain?.gain.setTargetAtTime(boosting ? 0.22 : 0, t, 0.06);
+    const windAmt = Math.min(0.16, ((opts?.speedMs ?? 0) / 60) * 0.16) * (opts?.interiorMuffle ? 0.45 : 1.0);
+    this.windGain?.gain.setTargetAtTime(windAmt, t, 0.12);
   }
 
   public triggerShift(): void {

@@ -101,9 +101,54 @@ const stopForSurface = (surface) => {
 };
 const dryStop = stopForSurface('asphalt');
 const wetStop = stopForSurface('wet');
+const gravelStop = stopForSurface('gravel');
 const snowStop = stopForSurface('snow');
 assert.ok(wetStop > dryStop, `Expected wet braking (${wetStop.toFixed(1)}m) > dry (${dryStop.toFixed(1)}m)`);
-assert.ok(snowStop > wetStop, `Expected snow braking (${snowStop.toFixed(1)}m) > wet (${wetStop.toFixed(1)}m)`);
+assert.ok(gravelStop > wetStop, `Expected gravel braking (${gravelStop.toFixed(1)}m) > wet (${wetStop.toFixed(1)}m)`);
+assert.ok(snowStop > gravelStop, `Expected snow braking (${snowStop.toFixed(1)}m) > gravel (${gravelStop.toFixed(1)}m)`);
+
+// Assert speed-sensitive steering reduces lock angle at high speed
+const slowSteer = createInitialPhysicsState();
+slowSteer.vz = -(40 / 3.6);
+stepVehiclePhysics(slowSteer, ferrari, {
+  throttle: 0, brake: 0, steer: 1, handbrake: false, boost: false,
+  surface: 'asphalt', gripMultiplier: 1, steerSensitivity: 1, modeGripFactor: 1, damagePenalty: 1,
+}, 1 / 60);
+const fastSteer = createInitialPhysicsState();
+fastSteer.vz = -(200 / 3.6);
+stepVehiclePhysics(fastSteer, ferrari, {
+  throttle: 0, brake: 0, steer: 1, handbrake: false, boost: false,
+  surface: 'asphalt', gripMultiplier: 1, steerSensitivity: 1, modeGripFactor: 1, damagePenalty: 1,
+}, 1 / 60);
+assert.ok(fastSteer.frontSteerRad < slowSteer.frontSteerRad * 0.6,
+  `Expected speed-sensitive steering attenuation: fast=${fastSteer.frontSteerRad.toFixed(3)} vs slow=${slowSteer.frontSteerRad.toFixed(3)}`);
+
+// Assert manual transmission shifting & neutral behavior
+const man = createInitialPhysicsState();
+man.gear = 0; // Neutral
+stepVehiclePhysics(man, ferrari, {
+  throttle: 1, brake: 0, steer: 0, handbrake: false, boost: false,
+  surface: 'asphalt', gripMultiplier: 1, steerSensitivity: 1, modeGripFactor: 1, damagePenalty: 1,
+  manualTransmission: true, shiftRequest: 0,
+}, 1 / 60);
+assert.ok(man.speedMs < 0.01, 'Neutral gear must not accelerate vehicle');
+assert.ok(man.rpm > ferrari.idleRpm, 'Neutral throttle must rev engine RPM');
+stepVehiclePhysics(man, ferrari, {
+  throttle: 0.5, brake: 0, steer: 0, handbrake: false, boost: false,
+  surface: 'asphalt', gripMultiplier: 1, steerSensitivity: 1, modeGripFactor: 1, damagePenalty: 1,
+  manualTransmission: true, shiftRequest: 1,
+}, 1 / 60);
+assert.equal(man.gear, 1, 'Manual shift up from neutral should enter gear 1');
+
+// Assert ABS activates under heavy braking on wet asphalt
+const absState = createInitialPhysicsState();
+absState.vz = -(100 / 3.6);
+stepVehiclePhysics(absState, ferrari, {
+  throttle: 0, brake: 1, steer: 0, handbrake: false, boost: false,
+  surface: 'wet', gripMultiplier: 1, steerSensitivity: 1, modeGripFactor: 1, damagePenalty: 1,
+  absEnabled: true,
+}, 1 / 60);
+assert.equal(absState.absActive, true, 'ABS should activate under full braking on wet asphalt');
 
 // Assert steering changes heading & creates lateral drift with handbrake
 const driftState = createInitialPhysicsState();
@@ -118,5 +163,6 @@ assert.ok(driftState.headingRad > 0.1, `Expected positive yaw on right steer, go
 assert.ok(driftState.slipDeg > 10, `Expected significant slip angle under handbrake drift, got ${driftState.slipDeg}`);
 
 fs.rmSync('.tmp-phys', { recursive: true, force: true });
-console.log(`Surface braking check: dry=${dryStop.toFixed(1)}m < wet=${wetStop.toFixed(1)}m < snow=${snowStop.toFixed(1)}m`);
+console.log(`Surface braking check: dry=${dryStop.toFixed(1)}m < wet=${wetStop.toFixed(1)}m < gravel=${gravelStop.toFixed(1)}m < snow=${snowStop.toFixed(1)}m`);
+console.log(`Speed-sensitive steering: 40km/h=${(slowSteer.frontSteerRad * 57.3).toFixed(1)}° > 200km/h=${(fastSteer.frontSteerRad * 57.3).toFixed(1)}°`);
 console.log('All physics assertions passed.\n');

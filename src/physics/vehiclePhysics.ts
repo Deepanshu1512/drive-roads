@@ -19,6 +19,9 @@ export interface PhysicsInput {
   steerSensitivity: number;
   modeGripFactor: number;
   damagePenalty: number; // 0..1 (1 = undamaged)
+  manualTransmission?: boolean;
+  shiftRequest?: -1 | 0 | 1; // -1 = down, +1 = up
+  absEnabled?: boolean;
 }
 
 export interface VehiclePhysicsState {
@@ -39,6 +42,8 @@ export interface VehiclePhysicsState {
   speedMs: number;
   slipDeg: number;
   wheelAngleRad: number;
+  frontSteerRad: number;
+  absActive: boolean;
 }
 
 export interface PhysicsStepEvent {
@@ -66,6 +71,8 @@ export function createInitialPhysicsState(x = 0, z = 22, headingRad = 0): Vehicl
     speedMs: 0,
     slipDeg: 0,
     wheelAngleRad: 0,
+    frontSteerRad: 0,
+    absActive: false,
   };
 }
 
@@ -103,29 +110,46 @@ export function stepVehiclePhysics(
   let vFwd = state.vx * fwdX + state.vz * fwdZ;
   let vLat = state.vx * rightX + state.vz * rightZ;
 
-  // Automatic transmission gear logic with real shift torque cut
+  // Transmission gear logic (supports both automatic & manual shifting)
   let shifted = false;
   if (state.shiftTimerS > 0) {
     state.shiftTimerS = Math.max(0, state.shiftTimerS - safeDt);
   }
 
-  // Handle switching between reverse and forward
-  if (input.brake > 0.2 && vFwd < 0.8 && input.throttle < 0.1) {
-    state.gear = -1;
-  } else if (input.throttle > 0.1 && vFwd > -0.8 && state.gear === -1) {
-    state.gear = 1;
+  if (input.manualTransmission) {
+    if (input.shiftRequest === 1 && state.gear < spec.gearRatios.length && state.shiftTimerS === 0) {
+      state.gear += 1;
+      state.shiftTimerS = spec.shiftDurationS;
+      shifted = true;
+    } else if (input.shiftRequest === -1 && state.gear > -1 && state.shiftTimerS === 0) {
+      state.gear -= 1;
+      state.shiftTimerS = spec.shiftDurationS * 0.7;
+      shifted = true;
+    }
+  } else {
+    // Handle switching between reverse and forward
+    if (input.brake > 0.2 && vFwd < 0.8 && input.throttle < 0.1) {
+      state.gear = -1;
+    } else if (input.throttle > 0.1 && vFwd > -0.8 && state.gear === -1) {
+      state.gear = 1;
+    }
   }
 
   const activeRatio =
-    state.gear === -1
-      ? Math.abs(spec.reverseRatio)
-      : spec.gearRatios[Math.max(0, Math.min(spec.gearRatios.length - 1, state.gear - 1))];
+    state.gear === 0
+      ? 0
+      : state.gear === -1
+        ? Math.abs(spec.reverseRatio)
+        : spec.gearRatios[Math.max(0, Math.min(spec.gearRatios.length - 1, state.gear - 1))];
 
   const wheelOmega = Math.abs(vFwd) / spec.wheelRadiusM;
-  const rawEngineRpm = (wheelOmega * activeRatio * spec.finalDrive * 60) / (2 * Math.PI);
+  const rawEngineRpm =
+    state.gear === 0
+      ? spec.idleRpm + input.throttle * (spec.redlineRpm - spec.idleRpm) * 0.78
+      : (wheelOmega * activeRatio * spec.finalDrive * 60) / (2 * Math.PI);
   state.rpm = Math.max(spec.idleRpm, Math.min(spec.redlineRpm, rawEngineRpm));
 
-  if (state.gear >= 1 && state.shiftTimerS === 0) {
+  if (!input.manualTransmission && state.gear >= 1 && state.shiftTimerS === 0) {
     if (state.rpm >= spec.shiftUpRpm && state.gear < spec.gearRatios.length && input.throttle > 0.2) {
       state.gear += 1;
       state.shiftTimerS = spec.shiftDurationS;
@@ -168,12 +192,23 @@ export function stepVehiclePhysics(
     driveForce = -Math.min(rawRev * input.brake * 0.55, maxTireLongForce * 0.55);
   }
 
-  // Braking & engine braking
+  // Braking, ABS modulation & engine braking
   let brakeForce = 0;
-  const isBraking = state.gear >= 1 && input.brake > 0.05 && vFwd > 0.8;
+  const isBraking = state.gear >= 0 && input.brake > 0.05 && vFwd > 0.8;
+  state.absActive = false;
   if (isBraking) {
-    brakeForce = Math.min(spec.brakeMaxForceN * input.brake, effMu * normalForce) * Math.sign(vFwd);
-  } else if (input.throttle < 0.05 && Math.abs(vFwd) > 0.5) {
+    const requestedBrake = spec.brakeMaxForceN * input.brake;
+    const gripLimit = effMu * normalForce;
+    const absOn = input.absEnabled !== false;
+    if (absOn && requestedBrake > gripLimit * 0.92 && vFwd > 3.5) {
+      state.absActive = true;
+      // Subtle ABS threshold pulse maintains steering authority under hard braking
+      const pulse = 0.88 + 0.1 * Math.sin(state.wheelAngleRad * 6.0);
+      brakeForce = gripLimit * pulse * Math.sign(vFwd);
+    } else {
+      brakeForce = Math.min(requestedBrake, gripLimit) * Math.sign(vFwd);
+    }
+  } else if (input.throttle < 0.05 && Math.abs(vFwd) > 0.5 && state.gear !== 0) {
     // Mild engine braking
     brakeForce = spec.massKg * 0.45 * Math.sign(vFwd);
   }
@@ -193,8 +228,11 @@ export function stepVehiclePhysics(
   state.vx = fwdX * vFwd + rightX * vLat;
   state.vz = fwdZ * vFwd + rightZ * vLat;
 
-  // Bicycle-model steering & lateral grip (Pacejka-like clamped response)
-  const steerAngle = input.steer * spec.maxSteerAngleRad * input.steerSensitivity;
+  // Speed-sensitive steering attenuation (crisp low-speed agility, calm high-speed stability)
+  const speedKmh = Math.abs(vFwd) * 3.6;
+  const highSpeedFactor = 1 / (1 + Math.pow(speedKmh / 115, 1.35) * 0.85);
+  const steerAngle = input.steer * spec.maxSteerAngleRad * input.steerSensitivity * highSpeedFactor;
+  state.frontSteerRad = steerAngle;
   const speedMag = Math.hypot(vFwd, vLat);
   if (speedMag > 0.25) {
     const yawRate = (vFwd / spec.wheelbaseM) * Math.tan(steerAngle);

@@ -253,15 +253,15 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             <div className="section-label">
               <Camera size={13} /> CAMERA & AUDIO
             </div>
-            <div className="segmented-row">
-              {(['chase', 'hood', 'roof'] as CameraView[]).map(v => (
+            <div className="segmented-row" style={{ gridTemplateColumns: 'repeat(5, 1fr)' }}>
+              {(['chase', 'close', 'hood', 'roof', 'cinematic'] as CameraView[]).map(v => (
                 <button
                   key={v}
                   type="button"
                   className={settings.cameraView === v ? 'active' : ''}
                   onClick={() => onUpdateSettings({ cameraView: v })}
                 >
-                  {v.toUpperCase()}
+                  {v === 'cinematic' ? 'CINE' : v.toUpperCase()}
                 </button>
               ))}
             </div>
@@ -286,6 +286,22 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   type="checkbox"
                   checked={settings.audioEnabled}
                   onChange={e => onUpdateSettings({ audioEnabled: e.target.checked })}
+                />
+              </label>
+              <label className="toggle-item">
+                <span>Manual Transmission (Q/E)</span>
+                <input
+                  type="checkbox"
+                  checked={settings.manualTransmission}
+                  onChange={e => onUpdateSettings({ manualTransmission: e.target.checked })}
+                />
+              </label>
+              <label className="toggle-item">
+                <span>ABS Braking Assist</span>
+                <input
+                  type="checkbox"
+                  checked={settings.absEnabled}
+                  onChange={e => onUpdateSettings({ absEnabled: e.target.checked })}
                 />
               </label>
               <label className="toggle-item">

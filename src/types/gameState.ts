@@ -3,7 +3,7 @@ import type { GraphicsQuality } from '../three/graphicsQuality';
 
 export type PhysicsMode = 'arcade' | 'drift' | 'realistic';
 export type TimeOfDay = 'day' | 'sunset' | 'night';
-export type CameraView = 'chase' | 'hood' | 'roof';
+export type CameraView = 'chase' | 'close' | 'hood' | 'roof' | 'cinematic';
 
 export interface GameSettings {
   graphicsQuality: GraphicsQuality;
@@ -23,6 +23,8 @@ export interface GameSettings {
   audioEnabled: boolean;
   audioVolume: number;
   headlightsOn: boolean;
+  manualTransmission: boolean;
+  absEnabled: boolean;
 }
 
 export const DEFAULT_SETTINGS: GameSettings = {
@@ -43,6 +45,8 @@ export const DEFAULT_SETTINGS: GameSettings = {
   audioEnabled: false,
   audioVolume: 0.75,
   headlightsOn: true,
+  manualTransmission: false,
+  absEnabled: true,
 };
 
 export interface PlayerProfile {

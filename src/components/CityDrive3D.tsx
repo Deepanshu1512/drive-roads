@@ -57,6 +57,7 @@ interface CityDrive3DProps {
 interface LoadedCarAsset {
   group: THREE.Group;
   wheels: THREE.Object3D[];
+  frontWheels: THREE.Object3D[];
   paintMaterials: Array<THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>;
 }
 
@@ -69,6 +70,7 @@ interface HudState {
   surfaceLabel: string;
   groundedWheels: number;
   airborne: boolean;
+  absActive: boolean;
   lat: number;
   lng: number;
   elevationM: number;
@@ -119,7 +121,7 @@ const MODE_GRIP: Record<GameSettings['physicsMode'], number> = {
   realistic: 1.0,
 };
 
-const CAM_ORDER: CameraView[] = ['chase', 'hood', 'roof'];
+const CAM_ORDER: CameraView[] = ['chase', 'close', 'hood', 'roof', 'cinematic'];
 
 export const CityDrive3D: React.FC<CityDrive3DProps> = ({
   selectedBrand,
@@ -177,6 +179,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     surfaceLabel: SURFACE_FRICTION.asphalt.label,
     groundedWheels: 4,
     airborne: false,
+    absActive: false,
     lat: spawnTarget.lat,
     lng: spawnTarget.lng,
     elevationM: 0,
@@ -195,6 +198,8 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     state: createInitialPhysicsState(0, 0, 0),
     suspension: createInitialSuspensionState(0, 0.24),
     streamingQueued: 0,
+    shiftRequest: 0 as -1 | 0 | 1,
+    cinematicAngle: 0,
     baseElevationM: 0,
     roadName: spawnTarget.label,
     surface: 'asphalt' as SurfaceType,
@@ -379,6 +384,14 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         onUpdateSettings({ headlightsOn: !simRef.current.settings.headlightsOn });
         return;
       }
+      if (e.code === 'KeyE' || e.code === 'BracketRight') {
+        simRef.current.shiftRequest = 1;
+        return;
+      }
+      if (e.code === 'KeyQ' || e.code === 'BracketLeft') {
+        simRef.current.shiftRequest = -1;
+        return;
+      }
       simRef.current.keys.add(e.code);
     };
     const onKeyUp = (e: KeyboardEvent) => simRef.current.keys.delete(e.code);
@@ -467,6 +480,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         const prevX = st.x;
         const prevZ = st.z;
 
+        const shiftReq = sim.shiftRequest;
+        sim.shiftRequest = 0;
+
         event = stepVehiclePhysics(
           st,
           spec,
@@ -481,6 +497,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             steerSensitivity: s.steerSensitivity,
             modeGripFactor: MODE_GRIP[s.physicsMode],
             damagePenalty: s.damageEnabled ? 1 - (sim.damage / 100) * 0.28 : 1,
+            manualTransmission: s.manualTransmission,
+            shiftRequest: shiftReq,
+            absEnabled: s.absEnabled,
           },
           dt
         );
@@ -595,11 +614,16 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           for (const w of asset.wheels) {
             w.rotation.x = st.wheelAngleRad;
           }
+          for (const fw of asset.frontWheels) {
+            fw.rotation.order = 'YXZ';
+            fw.rotation.y = -st.frontSteerRad;
+          }
         }
 
-        // Camera follow
+        // Camera follow (5 perspectives with smooth speed/acceleration feel)
         const nFwdX = Math.sin(st.headingRad);
         const nFwdZ = -Math.cos(st.headingRad);
+        const accelOffset = Math.max(-0.55, Math.min(0.85, st.longAccelMs2 * 0.045));
 
         if (s.cameraView === 'hood') {
           camera.position.set(st.x + nFwdX * 0.65, groundY + 1.55, st.z + nFwdZ * 0.65);
@@ -607,8 +631,24 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         } else if (s.cameraView === 'roof') {
           camera.position.lerp(new THREE.Vector3(st.x - nFwdX * 16, groundY + 18, st.z - nFwdZ * 16), Math.min(dt * 6, 1));
           camera.lookAt(st.x + nFwdX * 4, groundY + 0.8, st.z + nFwdZ * 4);
+        } else if (s.cameraView === 'close') {
+          const camBack = 5.6 + accelOffset + Math.min(1.4, st.speedMs * 0.022);
+          camera.position.lerp(
+            new THREE.Vector3(st.x - nFwdX * camBack, groundY + 2.35, st.z - nFwdZ * camBack),
+            Math.min(dt * 9.5, 1)
+          );
+          camera.lookAt(st.x + nFwdX * 7, groundY + 1.15, st.z + nFwdZ * 7);
+        } else if (s.cameraView === 'cinematic') {
+          sim.cinematicAngle += dt * 0.35;
+          const r = 8.5 + Math.min(2.5, st.speedMs * 0.03);
+          const ang = -st.headingRad + Math.sin(sim.cinematicAngle) * 1.15 + Math.PI;
+          camera.position.lerp(
+            new THREE.Vector3(st.x + Math.sin(ang) * r, groundY + 3.0 + Math.sin(sim.cinematicAngle * 0.6) * 0.6, st.z + Math.cos(ang) * r),
+            Math.min(dt * 4.5, 1)
+          );
+          camera.lookAt(st.x + nFwdX * 2, groundY + 1.0, st.z + nFwdZ * 2);
         } else {
-          const camBack = s.cameraDistance + Math.min(2.5, st.speedMs * 0.038);
+          const camBack = s.cameraDistance + accelOffset + Math.min(2.5, st.speedMs * 0.038);
           camera.position.lerp(
             new THREE.Vector3(
               st.x - nFwdX * camBack,
@@ -667,7 +707,8 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         throttle > 0,
         event.isDrifting,
         boosting,
-        s.audioVolume
+        s.audioVolume,
+        { speedMs: st.speedMs, interiorMuffle: s.cameraView === 'hood' }
       );
 
       renderer.render(scene, camera);
@@ -685,6 +726,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           surfaceLabel: SURFACE_FRICTION[sim.surface].label,
           groundedWheels: sim.suspension.groundedWheels,
           airborne: sim.suspension.airborne,
+          absActive: st.absActive,
           lat: geo.lat,
           lng: geo.lng,
           elevationM: Math.round(sim.baseElevationM + groundY),
@@ -963,6 +1005,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       gltf => {
         const root = gltf.scene;
         const wheels: THREE.Object3D[] = [];
+        const frontWheels: THREE.Object3D[] = [];
         const paintMaterials: Array<THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial> = [];
 
         if (selectedBrand.id === 'ferrari') {
@@ -991,7 +1034,10 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           }
           ['wheel_fl', 'wheel_fr', 'wheel_rl', 'wheel_rr'].forEach(n => {
             const w = root.getObjectByName(n);
-            if (w) wheels.push(w);
+            if (w) {
+              wheels.push(w);
+              if (n === 'wheel_fl' || n === 'wheel_fr') frontWheels.push(w);
+            }
           });
         } else if (selectedBrand.id === 'concept') {
           root.traverse(obj => {
@@ -1029,6 +1075,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         const asset: LoadedCarAsset = {
           group: normalizeModel(root, selectedBrand),
           wheels,
+          frontWheels,
           paintMaterials,
         };
         assetCacheRef.current.set(selectedBrand.id, asset);
@@ -1252,6 +1299,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
               <span className="hud-badge boost"><Flame size={11} /> NITRO</span>
             )}
             {hud.airborne && <span className="hud-badge drift">AIRBORNE</span>}
+            {hud.absActive && <span className="hud-badge boost">ABS</span>}
             {hud.drifting && <span className="hud-badge drift">DRIFT {hud.slipDeg}°</span>}
             <span className="hud-top">{hud.surfaceLabel} · {hud.groundedWheels}/4</span>
             <span className="hud-top">{hud.rpm} RPM</span>
@@ -1260,7 +1308,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             <span className="speed-num">{absSpeed}</span>
             <div className="speed-unit-col">
               <span className="gear-box">{hud.gear}</span>
-              <span className="speed-unit">KM/H</span>
+              <span className="speed-unit">{settings.manualTransmission ? 'MAN' : 'AUTO'} · KM/H</span>
             </div>
           </div>
           <div className="rpm-bar">

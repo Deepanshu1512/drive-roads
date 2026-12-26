@@ -1,0 +1,432 @@
+.driving-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #1b2228;
+}
+
+.osm-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  transition: filter 0.35s ease;
+}
+
+.driving-root.garage-blur .osm-layer {
+  filter: blur(4px) brightness(0.75);
+}
+
+.car-gl-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+}
+
+.car-gl-layer.interactive {
+  pointer-events: auto;
+  cursor: grab;
+}
+
+.car-gl-layer.interactive:active {
+  cursor: grabbing;
+}
+
+.car-loading-pill {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 30;
+  padding: 8px 16px;
+  background: rgba(12, 16, 20, 0.85);
+  border: 1px solid rgba(209, 250, 97, 0.5);
+  font-family: 'DM Mono', monospace;
+  font-size: 0.72rem;
+  color: #d1fa61;
+}
+
+.car-loading-pill.error {
+  border-color: #ef4444;
+  color: #fca5a5;
+}
+
+/* Top-right search & map style */
+.map-topbar {
+  position: absolute;
+  top: 16px;
+  right: 20px;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.osm-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 0 10px;
+  height: 36px;
+  background: rgba(12, 16, 20, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(10px);
+  color: #c2cbc4;
+}
+
+.osm-search input {
+  width: 170px;
+  background: transparent;
+  border: none;
+  color: #f4f6f3;
+  font-size: 0.76rem;
+  outline: none;
+}
+
+.osm-search input::placeholder {
+  color: #88968c;
+}
+
+.osm-search button {
+  height: 26px;
+  padding: 0 10px;
+  border: none;
+  background: #d1fa61;
+  color: #10140d;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.66rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.style-toggle {
+  display: flex;
+  height: 36px;
+  background: rgba(12, 16, 20, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(10px);
+}
+
+.style-toggle button {
+  padding: 0 10px;
+  border: none;
+  background: transparent;
+  color: #b7c0c7;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.62rem;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.style-toggle button + button {
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.style-toggle button:hover {
+  color: #ffffff;
+}
+
+.style-toggle button.active {
+  background: #d1fa61;
+  color: #10140d;
+  font-weight: 600;
+}
+
+/* Left city quick selector */
+.city-rail {
+  position: absolute;
+  top: 76px;
+  left: 20px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  width: 146px;
+  background: rgba(12, 16, 20, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+}
+
+.city-rail-label {
+  padding: 6px 10px;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.56rem;
+  letter-spacing: 0.14em;
+  color: #9aa79e;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.city-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 6px 10px;
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: transparent;
+  color: #d7ded9;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+
+.city-btn strong {
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.city-btn span {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.56rem;
+  color: #93a097;
+}
+
+.city-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.city-btn.active {
+  background: rgba(209, 250, 97, 0.16);
+  border-left: 2px solid #d1fa61;
+}
+
+.city-btn.active strong {
+  color: #d1fa61;
+}
+
+/* Bottom-left GPS panel */
+.gps-panel {
+  position: absolute;
+  bottom: 18px;
+  left: 20px;
+  z-index: 20;
+  padding: 8px 12px;
+  background: rgba(12, 16, 20, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.gps-loc {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #f4f6f3;
+}
+
+.compass-arrow {
+  color: #d1fa61;
+  transition: transform 0.1s linear;
+}
+
+.gps-coords {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.64rem;
+  color: #bcc6bf;
+}
+
+.controls-hint {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 3px;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.58rem;
+  color: #93a097;
+}
+
+.controls-hint kbd {
+  padding: 1px 4px;
+  margin-right: 2px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: #eef2ee;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.54rem;
+}
+
+/* Bottom-right speedometer */
+.speedo-panel {
+  position: absolute;
+  bottom: 18px;
+  right: 20px;
+  z-index: 20;
+  width: 158px;
+  padding: 8px 12px 10px;
+  background: rgba(12, 16, 20, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(10px);
+}
+
+.speedo-badges {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 16px;
+  margin-bottom: 2px;
+}
+
+.hud-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.56rem;
+  font-weight: 600;
+}
+
+.hud-badge.boost {
+  background: #f97316;
+  color: #111;
+}
+
+.hud-badge.drift {
+  background: #d1fa61;
+  color: #111;
+}
+
+.hud-top {
+  margin-left: auto;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.56rem;
+  color: #9aa79e;
+}
+
+.speedo-main {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.speed-num {
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 2.3rem;
+  font-weight: 700;
+  line-height: 1;
+  color: #f4f6f3;
+  font-variant-numeric: tabular-nums;
+}
+
+.speed-unit-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.gear-box {
+  padding: 1px 6px;
+  background: #d1fa61;
+  color: #10140d;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.speed-unit {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.56rem;
+  color: #9aa79e;
+}
+
+.rpm-bar {
+  margin-top: 7px;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.rpm-fill {
+  height: 100%;
+  background: #d1fa61;
+  transition: width 0.08s linear;
+}
+
+.rpm-fill.boost {
+  background: #f97316;
+}
+
+/* Touch controls (hidden on large desktops, shown on touch/smaller screens) */
+.touch-pad {
+  display: none;
+}
+
+.leaflet-control-attribution {
+  background: rgba(12, 16, 20, 0.65) !important;
+  color: #9ca7a0 !important;
+  font-size: 9px !important;
+}
+
+.leaflet-control-attribution a {
+  color: #d1fa61 !important;
+}
+
+@media (max-width: 960px) {
+  .city-rail,
+  .gps-panel {
+    display: none;
+  }
+
+  .map-topbar {
+    top: 58px;
+    left: 10px;
+    right: 10px;
+    justify-content: space-between;
+  }
+
+  .osm-search input {
+    width: 120px;
+  }
+
+  .speedo-panel {
+    bottom: 112px;
+    right: 10px;
+    width: 132px;
+  }
+
+  .touch-pad {
+    position: absolute;
+    bottom: 116px;
+    left: 10px;
+    z-index: 25;
+    display: flex;
+    gap: 10px;
+  }
+
+  .touch-steer,
+  .touch-pedals {
+    display: flex;
+    gap: 6px;
+  }
+
+  .touch-pad button {
+    width: 42px;
+    height: 42px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(12, 16, 20, 0.78);
+    color: #fff;
+    font-size: 0.9rem;
+    font-weight: 700;
+    touch-action: manipulation;
+  }
+
+  .touch-pad .pedal-gas {
+    border-color: #d1fa61;
+    color: #d1fa61;
+  }
+
+  .touch-pad .pedal-boost {
+    border-color: #f97316;
+    color: #f97316;
+  }
+}

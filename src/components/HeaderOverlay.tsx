@@ -18,7 +18,7 @@ export const HeaderOverlay: React.FC<HeaderOverlayProps> = ({
       <Compass size={22} className="logo-icon" />
       <div className="header-brand-text">
         <span className="wordmark">DRIVES ROAD</span>
-        <span className="wordmark-sub">3D AUTOMOTIVE CARTOGRAPHY</span>
+        <span className="wordmark-sub">REAL-WORLD 3D DRIVING</span>
       </div>
     </div>
     <nav className="header-mode-switch" aria-label="View mode">
@@ -28,7 +28,7 @@ export const HeaderOverlay: React.FC<HeaderOverlayProps> = ({
         onClick={() => onChangeViewMode('map')}
       >
         <Map size={13} />
-        3D MAP
+        DRIVE
       </button>
       <button
         type="button"
@@ -36,7 +36,7 @@ export const HeaderOverlay: React.FC<HeaderOverlayProps> = ({
         onClick={() => onChangeViewMode('garage')}
       >
         <CarFront size={13} />
-        CAR FOCUS
+        GARAGE
       </button>
     </nav>
   </header>

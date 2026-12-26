@@ -1,0 +1,45 @@
+.map-overlay-hud {
+  position: absolute;
+  bottom: 18px;
+  left: 20px;
+  z-index: 15;
+  pointer-events: none;
+}
+
+.coord-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 12px;
+  background: rgba(12, 16, 20, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+}
+
+.coord-location {
+  font-family: 'Space Grotesk', 'DM Sans', sans-serif;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #f4f6f3;
+}
+
+.coord-values {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.68rem;
+  color: #c2cbc4;
+}
+
+.coord-sep {
+  color: #6f7c73;
+}
+
+@media (max-width: 900px) {
+  .map-overlay-hud {
+    display: none;
+  }
+}

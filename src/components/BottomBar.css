@@ -1,0 +1,20 @@
+.bottom-bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 6px 16px;
+  background: #121518;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  font-family: 'DM Mono', monospace;
+  font-size: 0.72rem;
+  color: #b7c0c7;
+}
+
+.bottom-bar .info-item {
+  white-space: nowrap;
+}
+
+.bottom-bar .version {
+  margin-left: auto;
+  color: #d1fa61;
+}

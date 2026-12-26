@@ -1,0 +1,154 @@
+.brand-dock {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  width: min(760px, calc(100vw - 380px));
+  min-width: 340px;
+  background: rgba(12, 16, 20, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+}
+
+.brand-dock-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  flex-wrap: wrap;
+}
+
+.brand-active-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.brand-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.5);
+}
+
+.brand-active-info strong {
+  font-family: 'Space Grotesk', 'DM Sans', sans-serif;
+  font-size: 0.82rem;
+  color: #f4f6f3;
+  white-space: nowrap;
+}
+
+.brand-model {
+  font-size: 0.75rem;
+  color: #d1fa61;
+  white-space: nowrap;
+}
+
+.brand-specs {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.65rem;
+  color: #aab5ae;
+  white-space: nowrap;
+}
+
+.swatch-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.swatch-btn {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.15s ease, border-color 0.15s ease;
+}
+
+.swatch-btn:hover {
+  transform: scale(1.18);
+}
+
+.swatch-btn.active {
+  border-color: #d1fa61;
+  box-shadow: 0 0 0 2px rgba(209, 250, 97, 0.3);
+}
+
+.brand-strip {
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+}
+
+.brand-chip {
+  flex: 0 0 auto;
+  min-width: 92px;
+  padding: 7px 10px 8px;
+  border: none;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  background: transparent;
+  color: #b7c0c7;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+  position: relative;
+}
+
+.brand-chip:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: #ffffff;
+}
+
+.brand-chip.active {
+  background: rgba(209, 250, 97, 0.14);
+  color: #f4f6f3;
+}
+
+.chip-accent {
+  width: 18px;
+  height: 2px;
+  margin-bottom: 2px;
+}
+
+.chip-name {
+  font-family: 'Space Grotesk', 'DM Sans', sans-serif;
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.chip-model {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.58rem;
+  color: #8f9b93;
+  white-space: nowrap;
+}
+
+.brand-chip.active .chip-model {
+  color: #d1fa61;
+}
+
+@media (max-width: 900px) {
+  .brand-dock {
+    width: calc(100vw - 20px);
+    min-width: 0;
+    bottom: 10px;
+  }
+
+  .brand-specs {
+    display: none;
+  }
+}

@@ -1,0 +1,44 @@
+.scale-indicator {
+  position: absolute;
+  bottom: 18px;
+  right: 20px;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: rgba(12, 16, 20, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+
+.scale-bar {
+  display: flex;
+  align-items: flex-end;
+  width: 68px;
+}
+
+.scale-tick {
+  width: 1px;
+  height: 7px;
+  background: #d1fa61;
+}
+
+.scale-line {
+  flex: 1;
+  height: 2px;
+  background: #d1fa61;
+}
+
+.scale-label {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.68rem;
+  color: #e6ebe8;
+}
+
+@media (max-width: 900px) {
+  .scale-indicator {
+    display: none;
+  }
+}

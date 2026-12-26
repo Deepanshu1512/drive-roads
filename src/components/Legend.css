@@ -1,0 +1,56 @@
+.legend {
+  position: absolute;
+  top: 74px;
+  left: 20px;
+  z-index: 15;
+  padding: 9px 12px;
+  background: rgba(12, 16, 20, 0.68);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+
+.legend-title {
+  margin: 0 0 7px 0;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.6rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  color: #a9b8aa;
+}
+
+.legend-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.legend-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.7rem;
+  color: #e4e9e6;
+}
+
+.legend-mark.line {
+  width: 16px;
+  height: 3px;
+  flex-shrink: 0;
+}
+
+.legend-mark.swatch {
+  width: 10px;
+  height: 10px;
+  margin: 0 3px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 768px) {
+  .legend {
+    display: none;
+  }
+}

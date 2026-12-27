@@ -1,4 +1,4 @@
-export type Drivetrain = 'RWD' | 'AWD' | '4WD';
+export type Drivetrain = 'FWD' | 'RWD' | 'AWD' | '4WD';
 export type SurfaceType = 'asphalt' | 'wet' | 'gravel' | 'sand' | 'grass' | 'mud' | 'snow';
 
 export interface TorquePoint {
@@ -30,6 +30,9 @@ export interface VehiclePhysicsSpec {
   torqueCurve: TorquePoint[];
   brakeMaxForceN: number;
   frontBrakeBias: number;
+  wheelInertiaKgM2?: number;
+  parkingBrakeTorqueNm?: number;
+  engineBrakeNm?: number;
   tirePeakMu: number;
   corneringStiffness: number;
   suspensionStiffnessN: number;

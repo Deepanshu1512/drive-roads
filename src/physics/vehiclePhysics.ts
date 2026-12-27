@@ -4,6 +4,12 @@ import {
   type TorquePoint,
   type VehiclePhysicsSpec,
 } from './vehicleSpecs';
+import {
+  createInitialBrakingState,
+  DEFAULT_ABS_CONFIG,
+  stepBrakingSystem,
+  type BrakingState,
+} from './brakingSystem';
 
 const GRAVITY = 9.81;
 const AIR_DENSITY = 1.225;
@@ -44,6 +50,8 @@ export interface VehiclePhysicsState {
   wheelAngleRad: number;
   frontSteerRad: number;
   absActive: boolean;
+  brakeLightIntensity: number;
+  braking: BrakingState;
 }
 
 export interface PhysicsStepEvent {
@@ -73,6 +81,8 @@ export function createInitialPhysicsState(x = 0, z = 22, headingRad = 0): Vehicl
     wheelAngleRad: 0,
     frontSteerRad: 0,
     absActive: false,
+    brakeLightIntensity: 0,
+    braking: createInitialBrakingState(),
   };
 }
 
@@ -192,32 +202,37 @@ export function stepVehiclePhysics(
     driveForce = -Math.min(rawRev * input.brake * 0.55, maxTireLongForce * 0.55);
   }
 
-  // Braking, ABS modulation & engine braking
-  let brakeForce = 0;
+  // Wheel-level braking, longitudinal slip, ABS pressure modulation, engine braking & rear handbrake
   const isBraking = state.gear >= 0 && input.brake > 0.05 && vFwd > 0.8;
-  state.absActive = false;
-  if (isBraking) {
-    const requestedBrake = spec.brakeMaxForceN * input.brake;
-    const gripLimit = effMu * normalForce;
-    const absOn = input.absEnabled !== false;
-    if (absOn && requestedBrake > gripLimit * 0.92 && vFwd > 3.5) {
-      state.absActive = true;
-      // Subtle ABS threshold pulse maintains steering authority under hard braking
-      const pulse = 0.88 + 0.1 * Math.sin(state.wheelAngleRad * 6.0);
-      brakeForce = gripLimit * pulse * Math.sign(vFwd);
-    } else {
-      brakeForce = Math.min(requestedBrake, gripLimit) * Math.sign(vFwd);
-    }
-  } else if (input.throttle < 0.05 && Math.abs(vFwd) > 0.5 && state.gear !== 0) {
-    // Mild engine braking
-    brakeForce = spec.massKg * 0.45 * Math.sign(vFwd);
-  }
+  const activeBrakeU = state.gear >= 0 && vFwd > 0.05 ? input.brake : 0;
+  const wheelTireForceN = stepBrakingSystem(
+    state.braking,
+    spec,
+    {
+      vLongMs: vFwd,
+      brakeInput: activeBrakeU,
+      throttleInput: input.throttle,
+      handbrake: input.handbrake,
+      mu: effMu,
+      normalForceTotalN: normalForce,
+      frontLoadRatio: state.frontLoadRatio,
+      gear: state.gear,
+      rpm: state.rpm,
+      absConfig: {
+        ...DEFAULT_ABS_CONFIG,
+        enabled: input.absEnabled !== false,
+      },
+    },
+    safeDt
+  );
+  state.absActive = state.braking.absActive;
+  state.brakeLightIntensity = state.braking.brakeLightIntensity;
 
-  if (input.handbrake) {
-    brakeForce += Math.min(spec.brakeMaxForceN * 0.52, effMu * normalForce * 0.55) * Math.sign(vFwd);
-  }
-
-  const netLongForce = driveForce - brakeForce - dragForce - rollingForce;
+  // wheelTireForceN is negative when opposing forward motion; add directly into net longitudinal force
+  const netLongForce =
+    (activeBrakeU > 0.05 || input.handbrake || input.throttle < 0.05 ? driveForce + wheelTireForceN : driveForce) -
+    dragForce -
+    rollingForce;
   const prevFwd = vFwd;
   vFwd += (netLongForce / spec.massKg) * safeDt;
   if (Math.abs(vFwd) < 0.05 && input.throttle < 0.05 && input.brake < 0.05) vFwd = 0;

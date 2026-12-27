@@ -17,6 +17,12 @@ export interface OsmRoad {
 export interface OsmBuilding {
   id: number;
   heightM: number;
+  heightSource: 'explicit' | 'levels' | 'estimated';
+  minHeightM: number;
+  roofShape: string;
+  roofHeightM: number;
+  material?: string;
+  colour?: string;
   coords: LatLng[];
 }
 
@@ -155,12 +161,27 @@ export async function fetchOsmWorldData(origin: LatLng, radiusM = 400): Promise<
           const explicitH = parseFloat(tags.height || '');
           const levels = parseInt(tags['building:levels'] || '', 10);
           let heightM = 9 + (el.id % 4) * 3.5;
+          let heightSource: OsmBuilding['heightSource'] = 'estimated';
           if (Number.isFinite(explicitH) && explicitH > 2 && explicitH < 320) {
             heightM = explicitH;
+            heightSource = 'explicit';
           } else if (Number.isFinite(levels) && levels >= 1 && levels <= 120) {
             heightM = levels * 3.4;
+            heightSource = 'levels';
           }
-          buildings.push({ id: el.id, heightM, coords });
+          const minHeightRaw = parseFloat(tags.min_height || '');
+          const roofHeightRaw = parseFloat(tags['roof:height'] || '');
+          buildings.push({
+            id: el.id,
+            heightM,
+            heightSource,
+            minHeightM: Number.isFinite(minHeightRaw) && minHeightRaw >= 0 ? minHeightRaw : 0,
+            roofShape: tags['roof:shape'] || 'flat',
+            roofHeightM: Number.isFinite(roofHeightRaw) && roofHeightRaw > 0 ? Math.min(18, roofHeightRaw) : 0,
+            material: tags['building:material'],
+            colour: tags['building:colour'],
+            coords,
+          });
         } else if (coords.length >= 3) {
           if (tags.natural === 'water') {
             areas.push({ id: el.id, kind: 'water', coords });

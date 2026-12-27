@@ -635,19 +635,36 @@ export function buildRealWorldScene(
 
     // Two-material assignment: [0] = roof/cap, [1] = textured window facade walls
     const mesh = new THREE.Mesh(extrudeGeo, [roofMat, buildingMats[b.id % buildingMats.length]]);
-    mesh.position.y = minH - 0.5;
+    mesh.position.y = minH - 0.5 + (b.minHeightM || 0);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     group.add(mesh);
 
-    // Queue hard-surface rooftop mechanical HVAC unit & mast for larger footprints
-    if (b.heightM >= 9 && rooftopPlacements.length < 220) {
-      const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
-      const cz = pts.reduce((s, p) => s + p.z, 0) / pts.length;
+    const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+    const cz = pts.reduce((s, p) => s + p.z, 0) / pts.length;
+    const roofY = minH - 0.5 + (b.minHeightM || 0) + b.heightM;
+
+    // Reconstruct pitched/pyramidal roof silhouettes when OSM roof:shape metadata supports it
+    if (b.roofShape === 'pyramidal' || b.roofShape === 'hipped' || b.roofShape === 'gabled') {
+      const spanX = Math.max(...pts.map(p => p.x)) - Math.min(...pts.map(p => p.x));
+      const spanZ = Math.max(...pts.map(p => p.z)) - Math.min(...pts.map(p => p.z));
+      const rHeight = b.roofHeightM > 0 ? b.roofHeightM : Math.min(4.8, Math.max(1.8, Math.min(spanX, spanZ) * 0.25));
+      const rGeo = new THREE.ConeGeometry(Math.max(2, Math.max(spanX, spanZ) * 0.52), rHeight, 4);
+      geometries.push(rGeo);
+      const rMesh = new THREE.Mesh(rGeo, roofMat);
+      rMesh.position.set(cx, roofY + rHeight * 0.5, cz);
+      rMesh.rotation.y = Math.PI * 0.25;
+      rMesh.castShadow = true;
+      rMesh.receiveShadow = true;
+      group.add(rMesh);
+    }
+
+    // Queue hard-surface rooftop mechanical HVAC unit & mast for larger flat-roof footprints
+    if (b.roofShape === 'flat' && b.heightM >= 9 && rooftopPlacements.length < 220) {
       const d0 = pts[1] && pts[0] ? Math.atan2(pts[1].x - pts[0].x, pts[1].z - pts[0].z) : 0;
       rooftopPlacements.push({
         x: cx,
-        y: minH - 0.5 + b.heightM,
+        y: roofY,
         z: cz,
         yawRad: d0,
         heightM: b.heightM,

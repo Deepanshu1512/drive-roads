@@ -10,6 +10,7 @@ import {
   stepBrakingSystem,
   type BrakingState,
 } from './brakingSystem';
+import { computeCombinedSlipScale } from './combinedSlipTire';
 
 const GRAVITY = 9.81;
 const AIR_DENSITY = 1.225;
@@ -51,6 +52,7 @@ export interface VehiclePhysicsState {
   frontSteerRad: number;
   absActive: boolean;
   brakeLightIntensity: number;
+  lateralGripRatio: number; // 0..1 remaining lateral grip after longitudinal demand
   braking: BrakingState;
 }
 
@@ -82,6 +84,7 @@ export function createInitialPhysicsState(x = 0, z = 22, headingRad = 0): Vehicl
     frontSteerRad: 0,
     absActive: false,
     brakeLightIntensity: 0,
+    lateralGripRatio: 1,
     braking: createInitialBrakingState(),
   };
 }
@@ -264,11 +267,17 @@ export function stepVehiclePhysics(
   vFwd = state.vx * nFwdX + state.vz * nFwdZ;
   const prevLat = state.vx * nRightX + state.vz * nRightZ;
 
+  // Combined-slip friction circle coupling: heavy braking/drive consumes available lateral grip
+  const netLongDemandN = Math.abs(activeBrakeU > 0.05 || input.handbrake ? wheelTireForceN : driveForce);
+  const combined = computeCombinedSlipScale(netLongDemandN, effMu, normalForce);
+  state.lateralGripRatio = combined.lateralGripScale;
+
   const latGripFactor =
     spec.corneringStiffness *
     surf.mu *
     input.gripMultiplier *
     input.modeGripFactor *
+    combined.lateralGripScale *
     (input.handbrake ? 0.16 : 1.0);
   vLat = prevLat * Math.max(0, 1 - latGripFactor * safeDt);
   state.latAccelMs2 = (vLat - prevLat) / safeDt;

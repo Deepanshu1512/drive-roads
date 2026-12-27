@@ -32,6 +32,13 @@ import {
   DEFAULT_STREAMING_CONFIG,
   updateStreamingPlan,
 } from '../world/worldStreaming';
+import {
+  computeAckermannAngles,
+  computeVisualWheelOffsetY,
+  stepWheelAngularVelocity,
+} from '../physics/wheelKinematics';
+import { buildHierarchicalWheelRig, type VehicleWheelRig } from '../three/wheelRig';
+import { createSphericalOrbitController } from '../three/orbitCameraController';
 import { createCarEffects, type CarEffectsSystem } from '../three/carEffects3D';
 import { createWeatherSystem, type WeatherSystem } from '../three/weather3D';
 import { createSkyAtmosphere, type SkyAtmosphereSystem } from '../three/skyAtmosphere3D';
@@ -58,6 +65,7 @@ interface LoadedCarAsset {
   group: THREE.Group;
   wheels: THREE.Object3D[];
   frontWheels: THREE.Object3D[];
+  wheelRig: VehicleWheelRig | null;
   paintMaterials: Array<THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>;
 }
 
@@ -279,6 +287,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     renderer.shadowMap.enabled = gfx.shadowsEnabled;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMappingExposure = cfg.exposure;
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
@@ -360,6 +369,9 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
     controls.maxDistance = 24;
     controls.enabled = false;
     controlsRef.current = controls;
+
+    const sphericalOrbit = createSphericalOrbitController(renderer.domElement);
+    const orbitTarget = new THREE.Vector3();
 
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -611,12 +623,37 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
 
         const asset = activeAssetRef.current;
         if (asset) {
-          for (const w of asset.wheels) {
-            w.rotation.x = st.wheelAngleRad;
-          }
-          for (const fw of asset.frontWheels) {
-            fw.rotation.order = 'YXZ';
-            fw.rotation.y = -st.frontSteerRad;
+          const ack = computeAckermannAngles(st.frontSteerRad, spec.wheelbaseM, spec.trackWidthM);
+          const { angleRad } = stepWheelAngularVelocity(
+            st.wheelAngleRad,
+            st.speedMs * Math.sign(st.vx * Math.sin(st.headingRad) + st.vz * -Math.cos(st.headingRad) || 1),
+            spec.wheelRadiusM,
+            0 // physics already stepped angle; keep angular helper pure for rig sync
+          );
+          void angleRad;
+          if (asset.wheelRig) {
+            const restComp = 0.09;
+            const suspOffsetsY: [number, number, number, number] = [
+              computeVisualWheelOffsetY(sim.suspension.wheels[0].compression, restComp),
+              computeVisualWheelOffsetY(sim.suspension.wheels[1].compression, restComp),
+              computeVisualWheelOffsetY(sim.suspension.wheels[2].compression, restComp),
+              computeVisualWheelOffsetY(sim.suspension.wheels[3].compression, restComp),
+            ];
+            asset.wheelRig.update({
+              leftSteerRad: ack.leftRad,
+              rightSteerRad: ack.rightRad,
+              wheelAngleRad: st.wheelAngleRad,
+              suspOffsetsY,
+              camberRad: Math.max(-0.06, Math.min(0.06, st.latAccelMs2 * 0.004)),
+            });
+          } else {
+            for (const w of asset.wheels) {
+              w.rotation.x = st.wheelAngleRad;
+            }
+            for (const fw of asset.frontWheels) {
+              fw.rotation.order = 'YXZ';
+              fw.rotation.y = -ack.leftRad;
+            }
           }
         }
 
@@ -647,6 +684,15 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
             Math.min(dt * 4.5, 1)
           );
           camera.lookAt(st.x + nFwdX * 2, groundY + 1.0, st.z + nFwdZ * 2);
+        } else if (sphericalOrbit.isDragging && (s.cameraView === 'chase' || s.cameraView === 'close')) {
+          // User drag-orbits freely around moving car with terrain floor clamp
+          orbitTarget.set(st.x, groundY + 1.25, st.z);
+          sphericalOrbit.update({
+            dt,
+            camera,
+            target: orbitTarget,
+            sampleFloorY: world ? (x, z) => world.sampleHeight(x, z) : undefined,
+          });
         } else {
           const camBack = s.cameraDistance + accelOffset + Math.min(2.5, st.speedMs * 0.038);
           camera.position.lerp(
@@ -846,6 +892,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
       contactShadowGeo.dispose();
       contactShadowMat.dispose();
       contactShadowTex.dispose();
+      sphericalOrbit.dispose();
       controls.dispose();
       draco.dispose();
       pmrem.dispose();
@@ -1006,6 +1053,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         const root = gltf.scene;
         const wheels: THREE.Object3D[] = [];
         const frontWheels: THREE.Object3D[] = [];
+        let wheelRig: VehicleWheelRig | null = null;
         const paintMaterials: Array<THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial> = [];
 
         if (selectedBrand.id === 'ferrari') {
@@ -1032,13 +1080,20 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
               envMapIntensity: 1.6,
             });
           }
+          const rigEntries: Array<{ mesh: THREE.Object3D; name: string; isFront: boolean; side: 'left' | 'right' }> = [];
           ['wheel_fl', 'wheel_fr', 'wheel_rl', 'wheel_rr'].forEach(n => {
             const w = root.getObjectByName(n);
             if (w) {
               wheels.push(w);
-              if (n === 'wheel_fl' || n === 'wheel_fr') frontWheels.push(w);
+              const isFront = n === 'wheel_fl' || n === 'wheel_fr';
+              const side = n.endsWith('l') ? 'left' : 'right';
+              if (isFront) frontWheels.push(w);
+              rigEntries.push({ mesh: w, name: n, isFront, side });
             }
           });
+          if (rigEntries.length === 4) {
+            wheelRig = buildHierarchicalWheelRig(rigEntries);
+          }
         } else if (selectedBrand.id === 'concept') {
           root.traverse(obj => {
             const mesh = obj as THREE.Mesh;
@@ -1090,6 +1145,7 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
           group: normalizeModel(root, selectedBrand),
           wheels,
           frontWheels,
+          wheelRig,
           paintMaterials,
         };
         assetCacheRef.current.set(selectedBrand.id, asset);

@@ -1066,9 +1066,23 @@ export const CityDrive3D: React.FC<CityDrive3DProps> = ({
         }
 
         root.traverse(obj => {
-          if ((obj as THREE.Mesh).isMesh) {
-            obj.castShadow = true;
-            obj.receiveShadow = true;
+          const mesh = obj as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          mesh.castShadow = true;
+          mesh.receiveShadow = true;
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const m of mats) {
+            const std = m as THREE.MeshStandardMaterial;
+            if (!std || !std.isMeshStandardMaterial) continue;
+            const label = `${mesh.name} ${std.name}`.toLowerCase();
+            if (label.includes('tire') || label.includes('tyre') || label.includes('rubber')) {
+              std.roughness = Math.max(std.roughness, 0.86);
+              std.metalness = Math.min(std.metalness, 0.08);
+            } else if (label.includes('rim') || label.includes('chrome') || label.includes('metal') || label.includes('wheel_hub')) {
+              std.metalness = Math.max(std.metalness, 0.82);
+              std.roughness = Math.min(std.roughness, 0.28);
+              std.envMapIntensity = 1.45;
+            }
           }
         });
 

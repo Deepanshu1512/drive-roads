@@ -24,6 +24,12 @@ import {
   createRoadPbrTextures,
   createTerrainPbrTextures,
 } from '../three/proceduralTextures';
+import {
+  buildHardSurfaceWorldProps,
+  type HardSurfaceBridgeRailSegment,
+  type HardSurfaceLampPlacement,
+  type HardSurfaceRooftopPlacement,
+} from '../three/hardSurfaceProps';
 
 import {
   buildSharedRoadPolyline,
@@ -455,9 +461,14 @@ export function buildRealWorldScene(
   }> = [];
 
   const bridgePierMat = new THREE.MeshStandardMaterial({ color: 0x6f747b, roughness: 0.9, metalness: 0.08 });
-  const pierGeo = new THREE.CylinderGeometry(0.45, 0.55, 1, 8);
+  const pierGeo = new THREE.BoxGeometry(1.1, 1, 0.72);
   geometries.push(pierGeo);
   extraMaterials.push(bridgePierMat);
+
+  const lampPlacements: HardSurfaceLampPlacement[] = [];
+  const bridgeRailSegments: HardSurfaceBridgeRailSegment[] = [];
+  const rooftopPlacements: HardSurfaceRooftopPlacement[] = [];
+  let lampDistAcc = 0;
 
   for (const road of osm.roads) {
     const pts = road.coords.map(c => latLngToLocal(osm.origin, c));
@@ -498,7 +509,32 @@ export function buildRealWorldScene(
     });
     for (const seg of shared.segments) {
       surfaceSegments.push(seg);
-      if (seg.kind === 'bridge' || seg.kind === 'elevated_road') bridgeSegments++;
+      if (seg.kind === 'bridge' || seg.kind === 'elevated_road') {
+        bridgeSegments++;
+        bridgeRailSegments.push({
+          ax: seg.ax, ay: seg.ay, az: seg.az,
+          bx: seg.bx, by: seg.by, bz: seg.bz,
+          halfW: seg.halfW,
+        });
+      }
+      if (isMajor && seg.kind === 'road') {
+        const dx = seg.bx - seg.ax;
+        const dz = seg.bz - seg.az;
+        const len = Math.hypot(dx, dz);
+        lampDistAcc += len;
+        if (lampDistAcc >= 48 && len > 2 && lampPlacements.length < 180) {
+          lampDistAcc = 0;
+          const side = lampPlacements.length % 2 === 0 ? 1 : -1;
+          const rx = -dz / len;
+          const rz = dx / len;
+          const lx = (seg.ax + seg.bx) * 0.5 + rx * (seg.halfW + 1.05) * side;
+          const lz = (seg.az + seg.bz) * 0.5 + rz * (seg.halfW + 1.05) * side;
+          const ly = elevation.sample(lx, lz);
+          // Point luminaire outreach arm inward toward road centerline
+          const yawRad = Math.atan2(-rx * side, -rz * side);
+          lampPlacements.push({ x: lx, y: ly, z: lz, yawRad });
+        }
+      }
     }
 
     const geo = buildRoadRibbonGeometryFrom3D(shared.vertices, road.widthM);
@@ -603,7 +639,31 @@ export function buildRealWorldScene(
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     group.add(mesh);
+
+    // Queue hard-surface rooftop mechanical HVAC unit & mast for larger footprints
+    if (b.heightM >= 9 && rooftopPlacements.length < 220) {
+      const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+      const cz = pts.reduce((s, p) => s + p.z, 0) / pts.length;
+      const d0 = pts[1] && pts[0] ? Math.atan2(pts[1].x - pts[0].x, pts[1].z - pts[0].z) : 0;
+      rooftopPlacements.push({
+        x: cx,
+        y: minH - 0.5 + b.heightM,
+        z: cz,
+        yawRad: d0,
+        heightM: b.heightM,
+      });
+    }
   }
+
+  // Assemble all instanced hard-surface PBR infrastructure & rooftop props
+  const hardSurface = buildHardSurfaceWorldProps({
+    lamps: lampPlacements,
+    bridgeRails: bridgeRailSegments,
+    rooftops: rooftopPlacements,
+    anisotropy,
+  });
+  group.add(hardSurface.group);
+  windowMaterials.push(hardSurface.lampEmissiveMaterial);
 
   const spawn = findBestRoadSpawn(osm.roads, osm.origin, elevation.sample);
 
@@ -646,6 +706,7 @@ export function buildRealWorldScene(
   };
 
   const dispose = () => {
+    hardSurface.dispose();
     geometries.forEach(g => g.dispose());
     textures.forEach(t => t.dispose());
     extraMaterials.forEach(m => m.dispose());

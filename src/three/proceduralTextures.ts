@@ -317,3 +317,124 @@ export function createContactShadowTexture(): THREE.CanvasTexture {
   tex.needsUpdate = true;
   return tex;
 }
+
+export interface HardSurfacePbrSet {
+  map: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+  bumpMap: THREE.CanvasTexture;
+}
+
+export function createBrushedMetalPbrTextures(anisotropy = 8): HardSurfacePbrSet {
+  const size = 256;
+  const albedo = document.createElement('canvas');
+  albedo.width = size;
+  albedo.height = size;
+  const actx = albedo.getContext('2d')!;
+  actx.fillStyle = '#9ea6b0';
+  actx.fillRect(0, 0, size, size);
+
+  const rough = document.createElement('canvas');
+  rough.width = size;
+  rough.height = size;
+  const rctx = rough.getContext('2d')!;
+  rctx.fillStyle = '#5e5e5e';
+  rctx.fillRect(0, 0, size, size);
+
+  const bump = document.createElement('canvas');
+  bump.width = size;
+  bump.height = size;
+  const bctx = bump.getContext('2d')!;
+  bctx.fillStyle = '#808080';
+  bctx.fillRect(0, 0, size, size);
+
+  // Anisotropic brushed metal grain streaks + subtle panel seam
+  for (let y = 0; y < size; y++) {
+    const v = hash2D(y, 3, 53);
+    const bright = Math.floor(142 + v * 36);
+    actx.fillStyle = `rgba(${bright}, ${bright + 4}, ${bright + 8}, 0.36)`;
+    actx.fillRect(0, y, size, 1);
+
+    const rv = Math.floor(70 + v * 60);
+    rctx.fillStyle = `rgb(${rv},${rv},${rv})`;
+    rctx.fillRect(0, y, size, 1);
+
+    const bv = Math.floor(110 + v * 36);
+    bctx.fillStyle = `rgb(${bv},${bv},${bv})`;
+    bctx.fillRect(0, y, size, 1);
+  }
+
+  // Subtle riveted panel seam
+  actx.fillStyle = 'rgba(40, 46, 54, 0.45)';
+  actx.fillRect(0, 127, size, 2);
+  bctx.fillStyle = '#383838';
+  bctx.fillRect(0, 127, size, 2);
+
+  const make = (c: HTMLCanvasElement, isColor: boolean) => {
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = THREE.RepeatWrapping;
+    t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = anisotropy;
+    if (isColor) t.colorSpace = THREE.SRGBColorSpace;
+    t.needsUpdate = true;
+    return t;
+  };
+  return { map: make(albedo, true), roughnessMap: make(rough, false), bumpMap: make(bump, false) };
+}
+
+export function createConcretePbrTextures(anisotropy = 8): HardSurfacePbrSet {
+  const size = 256;
+  const albedo = document.createElement('canvas');
+  albedo.width = size;
+  albedo.height = size;
+  const actx = albedo.getContext('2d')!;
+  actx.fillStyle = '#8b8f94';
+  actx.fillRect(0, 0, size, size);
+
+  const rough = document.createElement('canvas');
+  rough.width = size;
+  rough.height = size;
+  const rctx = rough.getContext('2d')!;
+  rctx.fillStyle = '#dadada';
+  rctx.fillRect(0, 0, size, size);
+
+  const bump = document.createElement('canvas');
+  bump.width = size;
+  bump.height = size;
+  const bctx = bump.getContext('2d')!;
+  bctx.fillStyle = '#808080';
+  bctx.fillRect(0, 0, size, size);
+
+  for (let i = 0; i < 4800; i++) {
+    const x = Math.floor(hash2D(i, 1, 89) * size);
+    const y = Math.floor(hash2D(i, 2, 89) * size);
+    const v = hash2D(i, 3, 89);
+    const lum = Math.floor(110 + v * 58);
+    actx.fillStyle = `rgba(${lum}, ${lum + 2}, ${lum + 3}, 0.28)`;
+    actx.fillRect(x, y, 3, 3);
+    const bv = Math.floor(82 + v * 92);
+    bctx.fillStyle = `rgb(${bv},${bv},${bv})`;
+    bctx.fillRect(x, y, 3, 3);
+    const rv = Math.floor(195 + v * 55);
+    rctx.fillStyle = `rgb(${rv},${rv},${rv})`;
+    rctx.fillRect(x, y, 3, 3);
+  }
+
+  // Formwork expansion joints
+  actx.fillStyle = 'rgba(55, 58, 62, 0.35)';
+  actx.fillRect(0, 63, size, 2);
+  actx.fillRect(0, 191, size, 2);
+  bctx.fillStyle = '#404040';
+  bctx.fillRect(0, 63, size, 2);
+  bctx.fillRect(0, 191, size, 2);
+
+  const make = (c: HTMLCanvasElement, isColor: boolean) => {
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = THREE.RepeatWrapping;
+    t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = anisotropy;
+    if (isColor) t.colorSpace = THREE.SRGBColorSpace;
+    t.needsUpdate = true;
+    return t;
+  };
+  return { map: make(albedo, true), roughnessMap: make(rough, false), bumpMap: make(bump, false) };
+}
